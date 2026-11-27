@@ -66,7 +66,7 @@ initialize_database()
 
 DATASET_ID = "university-demo-v1"
 
-# Starter curriculum topics for /api/topics (expandable with full JSON export)
+# Starter curriculum topics for /api/topics (full 32 topics served by frontend)
 CURRICULUM_TOPICS = [
     {
         "slug": "select",
@@ -284,16 +284,45 @@ def _fetch_live_schema() -> dict:
         conn.close()
 
 
-def _translate_tsql_to_sqlite(sql: str) -> str:
-    """Translate common T-SQL SELECT TOP N syntax into SQLite-compatible LIMIT N."""
+def _prepare_sqlite_query(sql: str, dialect: str) -> str:
+    """Translate MySQL/T-SQL scalar and row-cap syntax into SQLite-compatible SQL."""
     cleaned = sql.strip().rstrip(";").strip()
-    top_match = re.match(r"^SELECT\s+(DISTINCT\s+)?TOP\s+(\d+)\s+(.+)$", cleaned, flags=re.IGNORECASE | re.DOTALL)
-    if top_match:
-        distinct_kw = top_match.group(1) or ""
-        limit_num = top_match.group(2)
-        rest = top_match.group(3)
-        if not re.search(r"\bLIMIT\s+\d+\s*$", rest, flags=re.IGNORECASE):
-            cleaned = f"SELECT {distinct_kw}{rest} LIMIT {limit_num}"
+
+    # Translate YEAR(), MONTH(), DAY() into SQLite strftime equivalents
+    cleaned = re.sub(
+        r"\bYEAR\s*\(([^()]+)\)",
+        r"CAST(strftime('%Y', \1) AS INTEGER)",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\bMONTH\s*\(([^()]+)\)",
+        r"CAST(strftime('%m', \1) AS INTEGER)",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\bDAY\s*\(([^()]+)\)",
+        r"CAST(strftime('%d', \1) AS INTEGER)",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+
+    if dialect == "tsql":
+        cleaned = re.sub(r"\bISNULL\s*\(", "IFNULL(", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\bLEN\s*\(", "LENGTH(", cleaned, flags=re.IGNORECASE)
+        top_match = re.match(
+            r"^SELECT\s+(DISTINCT\s+)?TOP\s+(\d+)\s+(.+)$",
+            cleaned,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if top_match:
+            distinct_kw = top_match.group(1) or ""
+            limit_num = top_match.group(2)
+            rest = top_match.group(3)
+            if not re.search(r"\bLIMIT\s+\d+\s*$", rest, flags=re.IGNORECASE):
+                cleaned = f"SELECT {distinct_kw}{rest} LIMIT {limit_num}"
+
     return cleaned
 
 
@@ -320,19 +349,39 @@ def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
     no_semi = re.sub(r";+\s*$", "", raw).strip()
     first_word = no_semi.split()[0].upper() if no_semi.split() else ""
 
-    if first_word in {"CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "BEGIN", "COMMIT", "ROLLBACK"}:
+    # Handle DDL, DML, and multi-line Transaction blocks in Read-Only Sandbox Inspection Mode
+    if first_word in {
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "TRUNCATE",
+        "BEGIN",
+        "START",
+        "COMMIT",
+        "ROLLBACK",
+    }:
+        is_tx = first_word in {"BEGIN", "START", "COMMIT", "ROLLBACK"}
         return {
             "status": "unsupported",
             "queryId": f"q-{int(datetime.now().timestamp() * 1000)}",
             "datasetId": dataset_id,
             "dialect": dialect,
-            "concepts": [{"id": "dml-ddl", "label": f"DDL / DML ({first_word})"}],
+            "concepts": [
+                {
+                    "id": "transactions-acid" if is_tx else "dml-ddl",
+                    "label": f"TRANSACTION / {first_word}" if is_tx else f"DDL / DML ({first_word})",
+                    "topicSlug": "transactions-acid" if is_tx else "dml-mutations",
+                }
+            ],
             "explanation": f"Parsed {first_word} statement in Read-Only Sandbox Inspection Mode.",
             "breakdown": [
                 {
                     "id": "stmt-1",
                     "sourceText": no_semi.splitlines()[0],
-                    "title": f"{first_word} Statement",
+                    "title": "Atomic Transaction Control" if is_tx else f"{first_word} Statement",
                     "explanation": "Live execution in the public sandbox is restricted to read-only SELECT and EXPLAIN queries.",
                 }
             ],
@@ -418,8 +467,12 @@ def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
         }
 
     # Validate against SQLite's query planner (EXPLAIN QUERY PLAN) without modifying data
-    sqlite_sql = _translate_tsql_to_sqlite(no_semi) if dialect == "tsql" else no_semi
-    plan_sql = sqlite_sql if re.match(r"^EXPLAIN\b", sqlite_sql, flags=re.IGNORECASE) else f"EXPLAIN QUERY PLAN {sqlite_sql}"
+    sqlite_sql = _prepare_sqlite_query(no_semi, dialect)
+    plan_sql = (
+        sqlite_sql
+        if re.match(r"^EXPLAIN\b", sqlite_sql, flags=re.IGNORECASE)
+        else f"EXPLAIN QUERY PLAN {sqlite_sql}"
+    )
 
     conn = get_connection()
     cursor = conn.cursor()
@@ -452,6 +505,16 @@ def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
     concepts = [{"id": "select", "label": "SELECT", "topicSlug": "select"}]
     breakdown = []
 
+    if re.match(r"^WITH\b", no_semi, flags=re.IGNORECASE):
+        is_rec = bool(re.search(r"\bUNION\s+ALL\b", no_semi, flags=re.IGNORECASE))
+        concepts.append(
+            {
+                "id": "recursive-ctes" if is_rec else "ctes",
+                "label": "RECURSIVE CTE" if is_rec else "WITH CTE",
+                "topicSlug": "recursive-ctes" if is_rec else "ctes",
+            }
+        )
+
     from_match = re.search(r"\bFROM\s+([a-zA-Z0-9_]+)", no_semi, flags=re.IGNORECASE)
     if from_match:
         breakdown.append(
@@ -474,7 +537,11 @@ def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
             }
         )
 
-    where_match = re.search(r"\bWHERE\s+(.+?)(?=\bGROUP\s+BY\b|\bHAVING\b|\bORDER\s+BY\b|\bLIMIT\b|$)", no_semi, flags=re.IGNORECASE | re.DOTALL)
+    where_match = re.search(
+        r"\bWHERE\s+(.+?)(?=\bGROUP\s+BY\b|\bHAVING\b|\bORDER\s+BY\b|\bLIMIT\b|$)",
+        no_semi,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
     if where_match:
         concepts.append({"id": "where", "label": "WHERE", "topicSlug": "where"})
         breakdown.append(
@@ -486,13 +553,16 @@ def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
             }
         )
 
+    if re.search(r"\bOVER\s*\(", no_semi, flags=re.IGNORECASE):
+        concepts.append({"id": "window-ranking", "label": "WINDOW FUNCTION", "topicSlug": "window-ranking"})
+
     if re.search(r"\b(COUNT|SUM|AVG|MIN|MAX)\s*\(", no_semi, flags=re.IGNORECASE):
         concepts.append({"id": "aggregate-functions", "label": "AGGREGATES", "topicSlug": "group-by-having"})
 
     if re.search(r"\bGROUP\s+BY\b", no_semi, flags=re.IGNORECASE):
         concepts.append({"id": "group-by-having", "label": "GROUP BY", "topicSlug": "group-by-having"})
 
-    select_match = re.match(r"^(?:EXPLAIN\s+)?SELECT\s+(.+?)\s+FROM\b", no_semi, flags=re.IGNORECASE | re.DOTALL)
+    select_match = re.search(r"\bSELECT\s+(.+?)\s+FROM\b", no_semi, flags=re.IGNORECASE | re.DOTALL)
     if select_match:
         breakdown.append(
             {
@@ -562,7 +632,7 @@ def api_get_datasets():
             {
                 "id": DATASET_ID,
                 "name": schema["name"],
-                "version": "1.0.0",
+                "version": "1.1",
                 "description": schema["description"],
                 "tableNames": [t["name"] for t in schema["tables"]],
             }
@@ -598,7 +668,7 @@ def api_evaluate_query():
         msg = analysis["diagnostics"][0]["message"] if analysis["diagnostics"] else "Invalid SQL query."
         return jsonify({"status": "error", "error": {"code": "INVALID_QUERY", "message": msg}}), 400
 
-    exec_sql = _translate_tsql_to_sqlite(query) if dialect == "tsql" else query.strip().rstrip(";").strip()
+    exec_sql = _prepare_sqlite_query(query, dialect)
     result = execute_query(exec_sql, confirmed=True)
 
     if not result.get("success", False):
