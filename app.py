@@ -10,7 +10,10 @@ from database import get_connection, initialize_database, reset_database
 from query_executor import execute_query
 
 app = Flask(__name__)
-CORS(app)
+import os
+# Configure CORS: only allow the frontend origin defined in environment
+frontend_origin = os.getenv('FRONTEND_ORIGIN', 'http://localhost:3000')
+CORS(app, origins=[frontend_origin])
 
 # ---------------------------------------------------------------------------
 # Token store – in‑memory, thread‑safe dictionary

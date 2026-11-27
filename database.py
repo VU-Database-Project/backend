@@ -2,7 +2,7 @@
 import sqlite3
 import os
 
-DATABASE = os.path.join("database", "learning.db")
+DATABASE = os.getenv("DATABASE_PATH", os.path.join("database", "learning.db"))
 
 
 def get_connection():
