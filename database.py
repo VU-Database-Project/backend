@@ -1,66 +1,156 @@
-
-import sqlite3
 import os
+import sqlite3
 
 DATABASE = os.getenv("DATABASE_PATH", os.path.join("database", "learning.db"))
 
 
 def get_connection():
-    os.makedirs("database", exist_ok=True)
+    db_dir = os.path.dirname(DATABASE)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
 
     conn = sqlite3.connect(DATABASE)
     conn.row_factory = sqlite3.Row
-
+    conn.execute("PRAGMA foreign_keys = ON;")
     return conn
+
+
+def _seed_schema(cursor):
+    cursor.executescript(
+        """
+        DROP VIEW IF EXISTS HonorStudents;
+        DROP TABLE IF EXISTS Enrollment;
+        DROP TABLE IF EXISTS Teacher;
+        DROP TABLE IF EXISTS Course;
+        DROP TABLE IF EXISTS Student;
+        DROP TABLE IF EXISTS Department;
+        DROP TABLE IF EXISTS students;
+
+        CREATE TABLE Department (
+            DepartmentID INT PRIMARY KEY,
+            DepartmentName VARCHAR(100) NOT NULL
+        );
+
+        CREATE TABLE Student (
+            StudentID INT PRIMARY KEY,
+            Name VARCHAR(100) NOT NULL,
+            Email VARCHAR(150) NOT NULL UNIQUE,
+            CGPA DECIMAL(3,2) NOT NULL,
+            DepartmentID INT NOT NULL,
+            FOREIGN KEY (DepartmentID) REFERENCES Department(DepartmentID)
+        );
+
+        CREATE TABLE Course (
+            CourseID VARCHAR(20) PRIMARY KEY,
+            CourseName VARCHAR(150) NOT NULL,
+            Credit DECIMAL(2,1) NOT NULL,
+            DepartmentID INT NOT NULL,
+            PrerequisiteCourseID VARCHAR(20) NULL,
+            FOREIGN KEY (DepartmentID) REFERENCES Department(DepartmentID),
+            FOREIGN KEY (PrerequisiteCourseID) REFERENCES Course(CourseID)
+        );
+
+        CREATE TABLE Enrollment (
+            EnrollmentID INT PRIMARY KEY,
+            StudentID INT NOT NULL,
+            CourseID VARCHAR(20) NOT NULL,
+            Semester VARCHAR(20) NOT NULL,
+            EnrolledDate DATE NOT NULL,
+            Grade VARCHAR(5) NULL,
+            FOREIGN KEY (StudentID) REFERENCES Student(StudentID),
+            FOREIGN KEY (CourseID) REFERENCES Course(CourseID)
+        );
+
+        CREATE TABLE Teacher (
+            TeacherID INT PRIMARY KEY,
+            Name VARCHAR(100) NOT NULL,
+            Designation VARCHAR(80) NOT NULL,
+            DepartmentID INT NOT NULL,
+            Salary DECIMAL(10,2) NOT NULL,
+            FOREIGN KEY (DepartmentID) REFERENCES Department(DepartmentID)
+        );
+
+        CREATE VIEW HonorStudents AS
+        SELECT StudentID, Name, CGPA, DepartmentID
+        FROM Student
+        WHERE CGPA >= 3.50;
+        """
+    )
+
+    cursor.executemany(
+        "INSERT INTO Department (DepartmentID, DepartmentName) VALUES (?, ?);",
+        [
+            (10, "Computer Science & Engineering"),
+            (20, "Electrical & Electronic Engineering"),
+            (30, "Business Administration"),
+        ],
+    )
+
+    cursor.executemany(
+        "INSERT INTO Student (StudentID, Name, Email, CGPA, DepartmentID) VALUES (?, ?, ?, ?, ?);",
+        [
+            (101, "Amina", "amina@demo.edu", 3.75, 10),
+            (102, "Rafi", "rafi@demo.edu", 3.20, 20),
+            (103, "Nadia", "nadia@demo.edu", 3.55, 10),
+            (104, "Sami", "sami@demo.edu", 3.42, 30),
+            (105, "Tuhin", "tuhin@demo.edu", 3.90, 20),
+        ],
+    )
+
+    cursor.executemany(
+        "INSERT INTO Course (CourseID, CourseName, Credit, DepartmentID, PrerequisiteCourseID) VALUES (?, ?, ?, ?, ?);",
+        [
+            ("CSE-1101", "Structured Programming", 3.0, 10, None),
+            ("CSE-2201", "Database Management Systems", 3.0, 10, "CSE-1101"),
+            ("CSE-2203", "Computer Algorithms", 3.0, 10, "CSE-2201"),
+            ("EEE-2101", "Digital Logic Design", 3.0, 20, None),
+            ("BBA-1101", "Principles of Management", 3.0, 30, None),
+        ],
+    )
+
+    cursor.executemany(
+        "INSERT INTO Enrollment (EnrollmentID, StudentID, CourseID, Semester, EnrolledDate, Grade) VALUES (?, ?, ?, ?, ?, ?);",
+        [
+            (1, 101, "CSE-2201", "Fall-2026", "2026-09-01", "A"),
+            (2, 101, "CSE-2203", "Fall-2026", "2026-09-02", "A-"),
+            (3, 102, "EEE-2101", "Fall-2026", "2026-09-03", "B+"),
+            (4, 103, "CSE-2201", "Fall-2026", "2026-09-04", "A-"),
+            (5, 105, "EEE-2101", "Fall-2026", "2026-09-05", "A+"),
+            (6, 104, "BBA-1101", "Spring-2027", "2027-01-15", None),
+        ],
+    )
+
+    cursor.executemany(
+        "INSERT INTO Teacher (TeacherID, Name, Designation, DepartmentID, Salary) VALUES (?, ?, ?, ?, ?);",
+        [
+            (501, "Dr. Farhana Rahman", "Associate Professor", 10, 125000),
+            (502, "Tanvir Ahmed", "Assistant Professor", 20, 105000),
+            (503, "Nusrat Jahan", "Lecturer", 30, 82000),
+            (504, "Dr. Mahmudul Hasan", "Professor", 10, 148000),
+        ],
+    )
 
 
 def initialize_database():
     conn = get_connection()
     cursor = conn.cursor()
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS students (
-            id INTEGER PRIMARY KEY,
-            name TEXT NOT NULL,
-            department TEXT,
-            age INTEGER,
-            cgpa REAL
+    try:
+        cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='Department';"
         )
-    """)
-
-    cursor.execute("""
-        INSERT OR IGNORE INTO students
-        (id, name, department, age, cgpa)
-        VALUES
-        (1, 'Emon', 'CSE', 22, 3.75),
-        (2, 'Rahim', 'EEE', 23, 3.50),
-        (3, 'Karim', 'CSE', 21, 3.90),
-        (4, 'Sakib', 'BBA', 24, 3.40)
-    """)
-
-    conn.commit()
-    conn.close()
+        if cursor.fetchone() is None:
+            _seed_schema(cursor)
+            conn.commit()
+    finally:
+        conn.close()
 
 
 def reset_database():
     conn = get_connection()
     cursor = conn.cursor()
-
     try:
-        cursor.execute("DELETE FROM students")
-
-        cursor.execute("""
-            INSERT INTO students
-            (id, name, department, age, cgpa)
-            VALUES
-            (1, 'Emon', 'CSE', 22, 3.75),
-            (2, 'Rahim', 'EEE', 23, 3.50),
-            (3, 'Karim', 'CSE', 21, 3.90),
-            (4, 'Sakib', 'BBA', 24, 3.40)
-        """)
-
+        _seed_schema(cursor)
         conn.commit()
-
     finally:
         conn.close()
 
