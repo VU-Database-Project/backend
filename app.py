@@ -8,7 +8,7 @@ from pathlib import Path
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
-from database import get_connection, initialize_database
+from database import get_connection, initialize_database, reset_database
 from query_executor import (
     MAX_QUERY_LENGTH,
     MAX_RESULT_ROWS,
@@ -27,6 +27,7 @@ DATASET_DESCRIPTION = (
     "the HonorStudents view."
 )
 DIALECTS = {"mysql", "tsql"}
+DML_DDL_KEYWORDS = {"CREATE", "ALTER", "DROP", "TRUNCATE", "INSERT", "UPDATE", "DELETE"}
 
 with (BASE_DIR / "curriculum.json").open(encoding="utf-8") as curriculum_file:
     CURRICULUM_TOPICS = json.load(curriculum_file)
@@ -34,12 +35,16 @@ with (BASE_DIR / "curriculum.json").open(encoding="utf-8") as curriculum_file:
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 
-_default_origins = {"http://localhost:5173", "http://127.0.0.1:5173"}
+_default_origins = {
+    "https://sql-explorer-ruddy.vercel.app",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+}
 _configured_origins = os.getenv(
     "FRONTEND_ORIGINS", os.getenv("FRONTEND_ORIGIN", "")
 )
 if _configured_origins.strip():
-    allowed_origins = {
+    allowed_origins = _default_origins | {
         origin.strip().rstrip("/")
         for origin in _configured_origins.split(",")
         if origin.strip()
@@ -58,7 +63,7 @@ CORS(
     },
 )
 
-# Initialise the local synthetic dataset before the WSGI application serves requests.
+# Initialise the local dataset before the WSGI application serves requests.
 initialize_database()
 
 
@@ -127,7 +132,6 @@ def _tokenize_sql(sql: str) -> list[dict]:
         if char.isdigit():
             end = index + 1
             while end < len(sql) and (sql[end].isalnum() or sql[end] in "._+-"):
-                # A +/- belongs to a numeric literal only after an exponent marker.
                 if sql[end] in "+-" and sql[end - 1].casefold() not in {"e"}:
                     break
                 end += 1
@@ -285,6 +289,50 @@ def _prepare_sqlite_query(sql: str, dialect: str) -> str:
     return _rewrite_sql_functions(prepared, dialect)
 
 
+def _prepare_mutation_sql(sql: str, dialect: str) -> str:
+    """Normalize MySQL/T-SQL DDL and DML syntax for SQLite execution."""
+    cleaned = sql.strip().rstrip(";").strip()
+    if dialect == "tsql":
+        cleaned = re.sub(
+            r"\bIDENTITY\s*\(\s*\d+\s*,\s*\d+\s*\)",
+            "AUTOINCREMENT",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r"\bISNULL\s*\(", "IFNULL(", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\bLEN\s*\(", "LENGTH(", cleaned, flags=re.IGNORECASE)
+    else:
+        cleaned = re.sub(r"\bAUTO_INCREMENT\b", "AUTOINCREMENT", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _extract_target_table(tokens: list[dict], first_word: str) -> str | None:
+    """Identify the target table name in an INSERT, UPDATE, DELETE, or TRUNCATE statement."""
+    if len(tokens) < 2:
+        return None
+    if first_word == "INSERT":
+        for i, tok in enumerate(tokens[:-1]):
+            if _word(tok) == "INTO":
+                nxt = tokens[i + 1]
+                return nxt["text"].strip('"`[]')
+        nxt = tokens[1]
+        return nxt["text"].strip('"`[]') if nxt["kind"] in {"word", "quoted_identifier"} else None
+    if first_word == "UPDATE":
+        nxt = tokens[1]
+        return nxt["text"].strip('"`[]') if nxt["kind"] in {"word", "quoted_identifier"} else None
+    if first_word == "DELETE":
+        for i, tok in enumerate(tokens[:-1]):
+            if _word(tok) == "FROM":
+                nxt = tokens[i + 1]
+                return nxt["text"].strip('"`[]')
+    if first_word == "TRUNCATE":
+        idx = 2 if len(tokens) > 2 and _word(tokens[1]) == "TABLE" else 1
+        if idx < len(tokens):
+            nxt = tokens[idx]
+            return nxt["text"].strip('"`[]') if nxt["kind"] in {"word", "quoted_identifier"} else None
+    return None
+
+
 def _contains_phrase(tokens: list[dict], phrase: tuple[str, ...], top_level: bool = False) -> bool:
     for index in range(len(tokens) - len(phrase) + 1):
         candidate = tokens[index : index + len(phrase)]
@@ -323,13 +371,6 @@ def _analysis_result(
 
 def _unsupported_statement(query: str, dialect: str, first_word: str) -> dict:
     statement_topics = {
-        "CREATE": ("data-types-ddl", "DDL statement"),
-        "ALTER": ("data-types-ddl", "DDL statement"),
-        "DROP": ("data-types-ddl", "DDL statement"),
-        "TRUNCATE": ("data-types-ddl", "DDL statement"),
-        "INSERT": ("dml-mutations", "INSERT statement"),
-        "UPDATE": ("dml-mutations", "UPDATE statement"),
-        "DELETE": ("dml-mutations", "DELETE statement"),
         "MERGE": ("dml-mutations", "MERGE statement"),
         "BEGIN": ("transactions-acid", "transaction control"),
         "START": ("transactions-acid", "transaction control"),
@@ -343,16 +384,16 @@ def _unsupported_statement(query: str, dialect: str, first_word: str) -> dict:
     if slug:
         concept["topicSlug"] = slug
     message = (
-        "Live execution is restricted to read-only SELECT, CTE SELECT, and EXPLAIN queries. "
-        "DDL, DML, stored procedures, triggers, and transaction commands are available as "
-        "learning topics but are not run against the shared sample database."
+        f"Parsed {label} in inspection mode. Multi-statement transaction blocks, stored procedures, "
+        "and triggers are explained as learning topics; single SELECT, INSERT, UPDATE, DELETE, "
+        "CREATE, ALTER, and DROP statements execute directly on the live database."
     )
     return _analysis_result(
         query,
         dialect,
         "unsupported",
         message,
-        [_make_diagnostic("SANDBOX_READ_ONLY_MODE", message, "warning")],
+        [_make_diagnostic("SANDBOX_INSPECTION_ONLY", message, "warning")],
         [concept],
         [
             {
@@ -537,7 +578,7 @@ def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
             dialect,
             "incomplete",
             "Waiting for a SQL query.",
-            [_make_diagnostic("EMPTY_QUERY", "Start typing a SELECT query or choose a quick example.", "info")],
+            [_make_diagnostic("EMPTY_QUERY", "Start typing a SQL query or choose a quick example.", "info")],
         )
 
     words = [_word(token) for token in tokens if token["kind"] == "word"]
@@ -547,12 +588,74 @@ def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
             first_word = "CREATEPROCEDURE"
         elif words[1] == "TRIGGER":
             first_word = "CREATETRIGGER"
-    mutation_words = {
-        "CREATE", "ALTER", "DROP", "TRUNCATE", "INSERT", "UPDATE", "DELETE", "MERGE",
-        "BEGIN", "START", "COMMIT", "ROLLBACK", "CREATEPROCEDURE", "CREATETRIGGER",
+
+    non_executable_words = {
+        "MERGE", "BEGIN", "START", "COMMIT", "ROLLBACK", "CREATEPROCEDURE", "CREATETRIGGER",
     }
-    if first_word in mutation_words:
+    if first_word in non_executable_words:
         return _unsupported_statement(raw, dialect, first_word)
+
+    # Reject multiple semicolon-separated statements in a single call
+    semicolons = [tok for tok in tokens if tok["text"] == ";" and tok["depth"] == 0]
+    if len(semicolons) > 1 or (len(semicolons) == 1 and semicolons[0] != tokens[-1]):
+        message = "Execute one SQL statement at a time."
+        return _analysis_result(
+            raw,
+            dialect,
+            "syntax_error",
+            message,
+            [_make_diagnostic("MULTIPLE_STATEMENTS", message)],
+        )
+
+    # Live DML / DDL support (INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, TRUNCATE)
+    if first_word in DML_DDL_KEYWORDS:
+        is_ddl = first_word in {"CREATE", "ALTER", "DROP"}
+        slug = "data-types-ddl" if is_ddl else "dml-mutations"
+        label = f"DDL / {first_word}" if is_ddl else f"DML / {first_word}"
+        diagnostics: list[dict] = []
+
+        if first_word in {"UPDATE", "DELETE"} and "WHERE" not in words:
+            diagnostics.append(
+                _make_diagnostic(
+                    "UNFILTERED_MUTATION",
+                    f"Warning: {first_word} has no WHERE clause and will affect every row in the table.",
+                    "warning",
+                )
+            )
+
+        target_table = _extract_target_table(tokens, first_word)
+        breakdown = [
+            {
+                "id": "mutation-statement",
+                "sourceText": raw.rstrip(";").strip(),
+                "title": f"Execute {first_word} {'Schema' if is_ddl else 'Table'} Update",
+                "explanation": (
+                    f"Modifies {target_table} in the live SQLite database and displays the updated rows."
+                    if target_table and not is_ddl
+                    else "Applies this change directly to the live SQLite database."
+                ),
+            }
+        ]
+        if "WHERE" in words:
+            where_tok = next(tok for tok in tokens if _word(tok) == "WHERE")
+            breakdown.append(
+                {
+                    "id": "where-clause",
+                    "sourceText": raw[where_tok["start"] :].rstrip(";").strip(),
+                    "title": "Target matching rows",
+                    "explanation": "Restricts which rows are updated or deleted.",
+                }
+            )
+
+        return _analysis_result(
+            raw,
+            dialect,
+            "valid",
+            f"Valid {first_word} statement ready to modify the live {DATASET_NAME} database.",
+            diagnostics=diagnostics,
+            concepts=[{"id": slug, "label": label, "topicSlug": slug}],
+            breakdown=breakdown,
+        )
 
     if first_word == "EXPLAIN":
         explain_words = words[1:]
@@ -649,8 +752,8 @@ def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
                 raw,
                 dialect,
                 "unsupported",
-                "This query uses a statement, relation, or SQL function that is not permitted in the read-only learning sandbox.",
-                [_make_diagnostic("SANDBOX_READ_ONLY_MODE", "Only read-only queries over the university sample schema and supported functions can be analyzed.", "warning")],
+                "This query uses a system table or function that is not permitted in the learning playground.",
+                [_make_diagnostic("SANDBOX_PROHIBITED_OBJECT", "System tables and restricted SQLite functions cannot be queried.", "warning")],
             )
         if "no such table" in lowered or "no such column" in lowered or "ambiguous column" in lowered:
             status = "semantic_error"
@@ -671,7 +774,7 @@ def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
         raw,
         dialect,
         "valid",
-        f"Valid {dialect_label} read-only query verified against the {DATASET_NAME} schema.",
+        f"Valid {dialect_label} query verified against the {DATASET_NAME} schema.",
         concepts=concepts,
         breakdown=breakdown,
     )
@@ -843,6 +946,84 @@ def api_evaluate_query():
         message = analysis["diagnostics"][0]["message"] if analysis["diagnostics"] else "Invalid SQL query."
         return _api_error("INVALID_QUERY", message, 400)
 
+    tokens = _tokenize_sql(payload["query"].strip())
+    words = [_word(token) for token in tokens if token["kind"] == "word"]
+    first_word = words[0] if words else ""
+
+    # Execute live DML / DDL mutations and return updated table rows immediately
+    if first_word in DML_DDL_KEYWORDS:
+        exec_sql = _prepare_mutation_sql(payload["query"], payload["dialect"])
+        target_table = _extract_target_table(tokens, first_word)
+
+        conn = get_connection()
+        cursor = conn.cursor()
+        try:
+            if first_word == "TRUNCATE":
+                if not target_table:
+                    raise ValueError("Invalid TRUNCATE syntax. Use: TRUNCATE TABLE TableName;")
+                safe_tbl = target_table.replace('"', '""')
+                exec_sql = f'DELETE FROM "{safe_tbl}"'
+
+            cursor.execute(exec_sql)
+            affected = cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
+            conn.commit()
+
+            if target_table and first_word in {"INSERT", "UPDATE", "DELETE", "TRUNCATE"}:
+                safe_tbl = target_table.replace('"', '""')
+                cursor.execute(f'SELECT * FROM "{safe_tbl}" LIMIT {MAX_RESULT_ROWS + 1}')
+                col_names = [d[0] for d in cursor.description] if cursor.description else []
+                fetched = [list(r) for r in cursor.fetchmany(MAX_RESULT_ROWS)]
+                truncated = cursor.fetchone() is not None
+                sample = fetched[0] if fetched else []
+                formatted_cols = []
+                for idx, col in enumerate(col_names):
+                    val = sample[idx] if idx < len(sample) else None
+                    if isinstance(val, bool):
+                        c_type = "boolean"
+                    elif isinstance(val, (int, float)):
+                        c_type = "number"
+                    elif isinstance(val, str):
+                        c_type = "string"
+                    else:
+                        c_type = "unknown"
+                    formatted_cols.append({"name": col, "type": c_type})
+
+                return jsonify(
+                    {
+                        "status": "success",
+                        "datasetId": payload["datasetId"],
+                        "dialect": payload["dialect"],
+                        "columns": formatted_cols,
+                        "rows": fetched,
+                        "rowCount": len(fetched),
+                        "truncated": truncated,
+                    }
+                )
+        except sqlite3.Error as exc:
+            conn.rollback()
+            return _api_error("EXECUTION_ERROR", str(exc), 400)
+        except ValueError as exc:
+            conn.rollback()
+            return _api_error("INVALID_QUERY", str(exc), 400)
+        finally:
+            conn.close()
+
+        return jsonify(
+            {
+                "status": "success",
+                "datasetId": payload["datasetId"],
+                "dialect": payload["dialect"],
+                "columns": [
+                    {"name": "Operation", "type": "string"},
+                    {"name": "RowsAffected", "type": "number"},
+                    {"name": "Status", "type": "string"},
+                ],
+                "rows": [[first_word, affected, "Schema updated in live SQLite database"]],
+                "rowCount": 1,
+                "truncated": False,
+            }
+        )
+
     sqlite_sql = _prepare_sqlite_query(payload["query"], payload["dialect"])
     result = execute_query(sqlite_sql)
     if not result.get("success"):
@@ -879,7 +1060,7 @@ def api_evaluate_query():
 
 
 # ---------------------------------------------------------------------------
-# Legacy v1 routes kept for read-only compatibility; they do not bypass the sandbox.
+# Legacy v1 routes
 # ---------------------------------------------------------------------------
 @app.get("/")
 def home():
@@ -918,7 +1099,9 @@ def get_schema(table_name: str):
 
 @app.get("/api/data/<table_name>")
 def get_data(table_name: str):
-    if table_name not in {"Department", "Student", "Course", "Enrollment", "Teacher"}:
+    schema = _fetch_live_schema()
+    valid_names = {table["name"] for table in schema["tables"]}
+    if table_name not in valid_names:
         return jsonify({"success": False, "error": "Table not found"}), 404
     conn = get_connection()
     try:
@@ -963,19 +1146,25 @@ def run_legacy_query():
 @app.post("/api/query/confirm")
 def confirm_legacy_query():
     return _api_error(
-        "READ_ONLY_SANDBOX",
-        "Query confirmation is disabled. The shared sample database is read-only.",
+        "DIRECT_EXECUTION_ENABLED",
+        "Mutations execute directly via /api/query/evaluate without a separate confirmation token.",
         410,
     )
 
 
 @app.post("/api/reset")
 def reset_db():
-    return _api_error(
-        "RESET_DISABLED",
-        "Database reset is disabled over HTTP. Reset sample data through the local development tools only.",
-        403,
-    )
+    try:
+        reset_database()
+        return jsonify(
+            {
+                "status": "success",
+                "success": True,
+                "message": "Database reset to initial university-demo-v1 state.",
+            }
+        )
+    except Exception as exc:
+        return _api_error("RESET_ERROR", str(exc), 500)
 
 
 if __name__ == "__main__":
