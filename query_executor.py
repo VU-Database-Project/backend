@@ -8,14 +8,6 @@ from database import get_connection
 MAX_QUERY_LENGTH = 10_000
 MAX_RESULT_ROWS = 500
 QUERY_TIMEOUT_SECONDS = 1.0
-_ALLOWED_RELATIONS = {
-    "department",
-    "student",
-    "course",
-    "enrollment",
-    "teacher",
-    "honorstudents",
-}
 _SAFE_FUNCTIONS = {
     "abs",
     "avg",
@@ -67,10 +59,10 @@ if hasattr(sqlite3, "SQLITE_RECURSIVE"):
 
 
 def sql_authorizer(action: int, arg1: str | None, arg2: str | None, database: str | None, source: str | None) -> int:
-    """Permit reads from the sample schema and a small set of safe SQL functions only."""
+    """Permit reads from any user table/view in main while blocking sqlite_* system tables and unsafe functions."""
     if action == sqlite3.SQLITE_READ:
         relation = (arg1 or "").casefold()
-        if relation.startswith("sqlite_") or relation not in _ALLOWED_RELATIONS:
+        if relation.startswith("sqlite_"):
             return sqlite3.SQLITE_DENY
         if database not in (None, "main"):
             return sqlite3.SQLITE_DENY
@@ -91,7 +83,7 @@ def sql_authorizer(action: int, arg1: str | None, arg2: str | None, database: st
 def _prepare_read_only_connection():
     conn = get_connection()
     # query_only is defense in depth; the authorizer below also blocks DDL, DML,
-    # transactions, PRAGMAs, ATTACH/DETACH, and reads outside the educational schema.
+    # transactions, PRAGMAs, ATTACH/DETACH, and system table reads.
     conn.execute("PRAGMA query_only = ON;")
     conn.set_authorizer(sql_authorizer)
     started_at = time.monotonic()
@@ -103,7 +95,7 @@ def _prepare_read_only_connection():
 
 
 def validate_read_only_query(query: str) -> None:
-    """Compile a query without executing it, rejecting writes and out-of-scope objects."""
+    """Compile a query without executing it, rejecting writes and system objects."""
     if not isinstance(query, str) or not query.strip():
         raise ValueError("Query cannot be empty")
     if len(query) > MAX_QUERY_LENGTH:
@@ -128,12 +120,8 @@ def _serialize_cell(value: Any) -> str | int | float | bool | None:
 
 
 def execute_query(query: str, confirmed: bool = False) -> dict:
-    """Execute a single read-only query and return bounded, JSON-compatible rows.
-
-    ``confirmed`` remains accepted for compatibility with older callers, but it never
-    grants permission to modify the database.
-    """
-    del confirmed  # Confirmation can never enable writes in the public sandbox.
+    """Execute a single read-only query and return bounded, JSON-compatible rows."""
+    del confirmed
 
     if not isinstance(query, str) or not query.strip():
         return {"success": False, "error": "Query cannot be empty"}
@@ -167,7 +155,7 @@ def execute_query(query: str, confirmed: bool = False) -> dict:
     except sqlite3.Error as exc:
         message = str(exc)
         if "not authorized" in message.casefold():
-            message = "This statement is not permitted in the read-only sandbox."
+            message = "This statement is not permitted in the learning playground."
         elif "interrupted" in message.casefold():
             message = "Query exceeded the execution time limit."
         return {"success": False, "error": message}
