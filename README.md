@@ -1,7 +1,7 @@
 # SQL Explorer API
 
-Flask API for the SQL Explorer frontend. It uses local SQLite by default and can use
-PostgreSQL, including Supabase PostgreSQL, when `DATABASE_URL` is configured.
+Flask API for the SQL Explorer frontend. PostgreSQL is the only supported database;
+the service requires `DATABASE_URL` and never falls back to SQLite or JSON data.
 
 ## Run locally
 
@@ -13,19 +13,22 @@ export FRONTEND_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 python app.py
 ```
 
-The app listens on `127.0.0.1:5000` by default. Without `DATABASE_URL`, the synthetic
-dataset is stored at `database/learning.db` (override with `DATABASE_PATH`). With
-`DATABASE_URL`, the backend connects to PostgreSQL using `psycopg2` and sets
-`search_path` to `public`.
+The app listens on `127.0.0.1:5000` by default. Configure `DATABASE_URL` with the
+PostgreSQL URI from the Supabase project's **Connect** dialog. Connections use
+`sslmode=require`, a five-second connect timeout, and the `public` schema.
 
-Get the PostgreSQL connection string from the Supabase project's **Connect** dialog and
-provide it as a server-side environment variable. `.env.example` lists variable names
-for reference; this app does not load `.env` files automatically.
+`.env.example` lists variable names only; it contains no credentials and is not loaded
+automatically. Configure `DATABASE_URL` as a secret environment variable in Render.
 
-On PostgreSQL startup, missing learning tables and the `honorstudents` view are created
-with `IF NOT EXISTS` / `CREATE OR REPLACE VIEW`. Seed rows use `ON CONFLICT DO NOTHING`.
-Existing tables are not dropped or replaced; a conflicting schema causes startup to fail.
-The `/api/reset` endpoint is disabled for PostgreSQL.
+Startup creates missing tables, indexes, constraints, and the `honorstudents` view
+without dropping or replacing existing relations. It applies only additive migrations
+for nullable `course.prerequisitecourseid` and `enrollment.grade` columns. Seed records
+use `ON CONFLICT DO NOTHING`; existing records are never overwritten. Incompatible
+columns, case-variant relation names, or invalid existing data stop startup with an
+explicit error so they can be migrated manually. `/api/reset` is disabled.
+
+The `curriculum.json` file supplies lesson text and examples only; it is not used as a
+database or query-result fallback.
 
 ## Frontend API
 
@@ -45,16 +48,20 @@ The request shape for analysis/evaluation is `{ "query": "...", "dialect": "mysq
 ## Safety model
 
 Read-only queries use a PostgreSQL read-only transaction and a one-second statement
-timeout, or SQLite's authorizer/query-only mode locally. Results are limited to 500 rows.
+timeout. Results are limited to 500 rows.
 Successful mutation statements executed through the playground are persisted. The API
 does not currently authenticate users; do not expose it publicly with a privileged
 database account.
 
-MySQL and T-SQL are curriculum-focused compatibility layers over PostgreSQL or SQLite,
-not live MySQL or SQL Server services.
+MySQL and T-SQL are curriculum-focused compatibility layers over PostgreSQL, not live
+MySQL or SQL Server services.
 
 ## Tests
 
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+Database-backed tests require `TEST_DATABASE_URL` to point to a dedicated PostgreSQL
+test database, never the production database. CRUD integration tests roll back their
+unique test record.

@@ -1,15 +1,16 @@
 import json
 import os
 import psycopg2
-import tempfile
 import unittest
-from pathlib import Path
+import uuid
 from unittest.mock import MagicMock, patch
 
 
-_TEST_DIRECTORY = tempfile.TemporaryDirectory(prefix="sql-explorer-backend-test-")
-os.environ["DATABASE_PATH"] = str(Path(_TEST_DIRECTORY.name) / "learning.db")
-os.environ.pop("DATABASE_URL", None)
+TEST_DATABASE_URL = (os.environ.get("TEST_DATABASE_URL") or "").strip()
+if TEST_DATABASE_URL:
+    os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+else:
+    os.environ.pop("DATABASE_URL", None)
 
 from app import (  # noqa: E402
     CURRICULUM_TOPICS,
@@ -18,14 +19,107 @@ from app import (  # noqa: E402
     _prepare_postgresql_query,
     app,
 )
-from database import reset_database  # noqa: E402
+from database import get_connection, reset_database  # noqa: E402
 from query_executor import validate_read_only_query  # noqa: E402
 
 
+class DatabaseConfigurationTestCase(unittest.TestCase):
+    def test_database_url_is_required_and_no_fallback_is_opened(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("database.psycopg2.connect") as connect,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "DATABASE_URL is required"):
+                get_connection()
+
+        connect.assert_not_called()
+
+    def test_postgresql_connection_requires_ssl(self):
+        dsn = "postgresql://test.invalid/database"
+        with (
+            patch.dict(os.environ, {"DATABASE_URL": dsn}),
+            patch("database.psycopg2.connect", return_value=object()) as connect,
+        ):
+            get_connection()
+
+        connect.assert_called_once_with(
+            dsn,
+            connect_timeout=5,
+            options="-c search_path=public",
+            sslmode="require",
+        )
+
+    def test_health_endpoint_never_falls_back_when_database_url_is_missing(self):
+        with (
+            patch("app.is_postgres", return_value=False),
+            patch("app.get_connection") as connect,
+        ):
+            response = app.test_client().get("/api/health/db")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.get_json()["error"]["code"],
+            "DATABASE_NOT_CONFIGURED",
+        )
+        connect.assert_not_called()
+
+    def test_health_endpoint_reports_read_only_query_results(self):
+        connection = MagicMock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.side_effect = [(1,), (5,)]
+
+        with (
+            patch("app.is_postgres", return_value=True),
+            patch("app.get_connection", return_value=connection),
+        ):
+            response = app.test_client().get("/api/health/db")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.get_json()["checks"],
+            {"select_1": 1, "student_count": 5},
+        )
+        connection.set_session.assert_called_once_with(readonly=True)
+        self.assertEqual(
+            [call.args[0] for call in cursor.execute.call_args_list],
+            [
+                "SET LOCAL statement_timeout = '5000ms'",
+                "SELECT 1",
+                "SELECT COUNT(*) FROM student",
+            ],
+        )
+        connection.close.assert_called_once()
+
+    def test_health_endpoint_does_not_return_connection_credentials(self):
+        with (
+            patch("app.is_postgres", return_value=True),
+            patch(
+                "app.get_connection",
+                side_effect=psycopg2.OperationalError("connection-details-sentinel"),
+            ),
+        ):
+            response = app.test_client().get("/api/health/db")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn(
+            "connection-details-sentinel",
+            response.get_data(as_text=True),
+        )
+
+    def test_static_topic_endpoint_remains_available_without_database(self):
+        response = app.test_client().get("/api/topics")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.get_json()), 32)
+
+
+@unittest.skipUnless(
+    TEST_DATABASE_URL,
+    "Set TEST_DATABASE_URL to an isolated PostgreSQL test database.",
+)
 class ApiTestCase(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
-        reset_database()
         self.payload = {
             "dialect": "mysql",
             "datasetId": DATASET_ID,
@@ -84,13 +178,16 @@ class ApiTestCase(unittest.TestCase):
             patch("app.is_postgres", return_value=True),
             patch(
                 "app.get_connection",
-                side_effect=psycopg2.OperationalError("password=secret"),
+                side_effect=psycopg2.OperationalError("connection-details-sentinel"),
             ),
         ):
             response = self.client.get("/api/health/db")
 
         self.assertEqual(response.status_code, 503)
-        self.assertNotIn("secret", response.get_data(as_text=True))
+        self.assertNotIn(
+            "connection-details-sentinel",
+            response.get_data(as_text=True),
+        )
 
     def test_postgresql_dialect_translation(self):
         tsql = _prepare_postgresql_query(
@@ -166,18 +263,21 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(len(datasets), 1)
         self.assertEqual(datasets[0]["id"], DATASET_ID)
         self.assertEqual(datasets[0]["version"], "1.1")
-        self.assertIn("Student", datasets[0]["tableNames"])
-        self.assertIn("HonorStudents", datasets[0]["tableNames"])
+        self.assertIn("student", datasets[0]["tableNames"])
+        self.assertIn("honorstudents", datasets[0]["tableNames"])
 
         schema_response = self.client.get(f"/api/datasets/{DATASET_ID}/schema")
         self.assertEqual(schema_response.status_code, 200)
         schema = schema_response.get_json()
         self.assertEqual(schema["datasetId"], DATASET_ID)
         self.assertEqual({table["name"] for table in schema["tables"]}, set(datasets[0]["tableNames"]))
-        student = next(table for table in schema["tables"] if table["name"] == "Student")
+        student = next(table for table in schema["tables"] if table["name"] == "student")
         student_columns = {column["name"]: column for column in student["columns"]}
-        self.assertTrue(student_columns["StudentID"]["isPrimaryKey"])
-        self.assertEqual(student_columns["DepartmentID"]["references"], "Department.DepartmentID")
+        self.assertTrue(student_columns["studentid"]["isPrimaryKey"])
+        self.assertEqual(
+            student_columns["departmentid"]["references"],
+            "department.departmentid",
+        )
 
         missing = self.client.get("/api/datasets/other-dataset/schema")
         self.assertEqual(missing.status_code, 404)
@@ -331,7 +431,7 @@ class ApiTestCase(unittest.TestCase):
             "WITH targets AS (SELECT StudentID FROM Student) DELETE FROM Student",
             "SELECT * FROM Student; DELETE FROM Student",
             "ATTACH DATABASE '/tmp/other.db' AS other",
-            "SELECT * FROM sqlite_master",
+            "SELECT * FROM pg_catalog.pg_class",
         ]
         for query in unsafe_queries:
             with self.subTest(query=query):
@@ -381,6 +481,53 @@ class ApiTestCase(unittest.TestCase):
         paths = {rule.rule for rule in app.url_map.iter_rules()}
         self.assertNotIn("/api/query/compare", paths)
         self.assertEqual(self.client.post("/api/query/compare", json={}).status_code, 404)
+
+
+@unittest.skipUnless(
+    TEST_DATABASE_URL,
+    "Set TEST_DATABASE_URL to an isolated PostgreSQL test database.",
+)
+class PostgreSQLCrudIntegrationTest(unittest.TestCase):
+    def test_insert_select_update_delete_rollback_test_record(self):
+        connection = get_connection()
+        student_id = 1_000_000_000 + uuid.uuid4().int % 1_000_000_000
+        email = f"migration-test-{uuid.uuid4().hex}@example.invalid"
+        try:
+            connection.set_session(readonly=False)
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO student
+                        (studentid, name, email, cgpa, departmentid)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (student_id, "Migration Test", email, 3.25, 10),
+                )
+                cursor.execute(
+                    "SELECT name FROM student WHERE studentid = %s AND email = %s",
+                    (student_id, email),
+                )
+                self.assertEqual(cursor.fetchone(), ("Migration Test",))
+
+                cursor.execute(
+                    "UPDATE student SET name = %s WHERE studentid = %s AND email = %s",
+                    ("Migration Test Updated", student_id, email),
+                )
+                self.assertEqual(cursor.rowcount, 1)
+
+                cursor.execute(
+                    "DELETE FROM student WHERE studentid = %s AND email = %s",
+                    (student_id, email),
+                )
+                self.assertEqual(cursor.rowcount, 1)
+                cursor.execute(
+                    "SELECT COUNT(*) FROM student WHERE studentid = %s AND email = %s",
+                    (student_id, email),
+                )
+                self.assertEqual(cursor.fetchone(), (0,))
+        finally:
+            connection.rollback()
+            connection.close()
 
 
 if __name__ == "__main__":
