@@ -1,227 +1,716 @@
+import json
 import os
 import re
-import secrets
-import threading
-from datetime import datetime, timedelta, timezone
+import sqlite3
+import uuid
+from pathlib import Path
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
-from database import get_connection, initialize_database, reset_database
-from query_executor import execute_query
+from database import get_connection, initialize_database
+from query_executor import (
+    MAX_QUERY_LENGTH,
+    MAX_RESULT_ROWS,
+    execute_query,
+    validate_read_only_query,
+)
+
+
+BASE_DIR = Path(__file__).resolve().parent
+DATASET_ID = "university-demo-v1"
+DATASET_NAME = "University Academic Records"
+DATASET_VERSION = "1.1"
+DATASET_DESCRIPTION = (
+    "Complete undergraduate relational dataset with departments, students, courses "
+    "(with prerequisites), enrollments (with dates), faculty (with salaries), and "
+    "the HonorStudents view."
+)
+DIALECTS = {"mysql", "tsql"}
+
+with (BASE_DIR / "curriculum.json").open(encoding="utf-8") as curriculum_file:
+    CURRICULUM_TOPICS = json.load(curriculum_file)
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 
-# Allow production Vercel frontend, local Vite/React dev servers, and optional env override
-allowed_origins = {
-    "https://sql-explorer-ruddy.vercel.app",
-    "http://localhost:5173",
-    "http://localhost:3000",
-}
-env_origin = os.getenv("FRONTEND_ORIGIN", "").strip()
-if env_origin:
-    for origin in env_origin.split(","):
-        if origin.strip():
-            allowed_origins.add(origin.strip().rstrip("/"))
+_default_origins = {"http://localhost:5173", "http://127.0.0.1:5173"}
+_configured_origins = os.getenv(
+    "FRONTEND_ORIGINS", os.getenv("FRONTEND_ORIGIN", "")
+)
+if _configured_origins.strip():
+    allowed_origins = {
+        origin.strip().rstrip("/")
+        for origin in _configured_origins.split(",")
+        if origin.strip()
+    }
+else:
+    allowed_origins = _default_origins
 
 CORS(
     app,
-    resources={r"/*": {"origins": list(allowed_origins)}},
-    methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization"],
+    resources={
+        r"/api/.*": {
+            "origins": sorted(allowed_origins),
+            "methods": ["GET", "POST", "OPTIONS"],
+            "allow_headers": ["Content-Type"],
+        }
+    },
 )
 
-# ---------------------------------------------------------------------------
-# Token store – in-memory, thread-safe dictionary (for legacy /api/query)
-# ---------------------------------------------------------------------------
-_TOKEN_LOCK = threading.Lock()
-_CONFIRM_TOKENS: dict[str, dict] = {}
-_TOKEN_EXPIRY_SECONDS = 10
-
-
-def _store_token(query: str) -> str:
-    token = secrets.token_urlsafe(32)
-    expires = datetime.now(timezone.utc) + timedelta(seconds=_TOKEN_EXPIRY_SECONDS)
-    with _TOKEN_LOCK:
-        _CONFIRM_TOKENS[token] = {"query": query, "expires": expires}
-    return token
-
-
-def _validate_and_pop_token(token: str) -> str | None:
-    with _TOKEN_LOCK:
-        data = _CONFIRM_TOKENS.get(token)
-        if not data:
-            return None
-        if datetime.now(timezone.utc) > data["expires"]:
-            del _CONFIRM_TOKENS[token]
-            return None
-        del _CONFIRM_TOKENS[token]
-        return data["query"]
-
-
-# ---------------------------------------------------------------------------
-# Initialise DB on start-up
-# ---------------------------------------------------------------------------
+# Initialise the local synthetic dataset before the WSGI application serves requests.
 initialize_database()
 
-DATASET_ID = "university-demo-v1"
 
-# Starter curriculum topics for /api/topics (full 32 topics served by frontend)
-CURRICULUM_TOPICS = [
-    {
-        "slug": "select",
-        "title": "SELECT & Column Projection",
-        "category": "Stage 1: Foundations",
-        "difficulty": "Beginner",
-        "summary": "Retrieve specific columns or all columns (*) from a relational table.",
-        "prerequisites": [],
-        "overview": "The SELECT clause specifies which columns appear in the output table, while FROM identifies the source relation.",
-        "whyItExists": "Fetching only required columns reduces network payload and keeps query intent explicit.",
-        "syntaxByDialect": {
-            "mysql": "SELECT col1, col2 FROM TableName;",
-            "tsql": "SELECT col1, col2 FROM TableName;",
-        },
-        "components": [
-            {"token": "SELECT", "meaning": "Defines the output projection list."},
-            {"token": "FROM", "meaning": "Specifies the base table to read rows from."},
+# ---------------------------------------------------------------------------
+# SQL tokenization and the small MySQL/T-SQL compatibility layer
+# ---------------------------------------------------------------------------
+def _consume_quoted(sql: str, start: int, opener: str, closer: str | None = None) -> int:
+    closer = closer or opener
+    index = start + 1
+    while index < len(sql):
+        char = sql[index]
+        if char == "\\" and opener == "'" and index + 1 < len(sql):
+            index += 2
+            continue
+        if char == closer:
+            if index + 1 < len(sql) and sql[index + 1] == closer:
+                index += 2
+                continue
+            return index + 1
+        index += 1
+    return len(sql)
+
+
+def _skip_sql_atom(sql: str, index: int) -> int:
+    if sql.startswith("--", index):
+        newline = sql.find("\n", index + 2)
+        return len(sql) if newline < 0 else newline + 1
+    if sql.startswith("/*", index):
+        end = sql.find("*/", index + 2)
+        return len(sql) if end < 0 else end + 2
+    char = sql[index]
+    if char in "'\"`":
+        return _consume_quoted(sql, index, char)
+    if char == "[":
+        return _consume_quoted(sql, index, "[", "]")
+    return index
+
+
+def _tokenize_sql(sql: str) -> list[dict]:
+    """Return source-positioned tokens while excluding comments and quoted content."""
+    tokens: list[dict] = []
+    index = 0
+    depth = 0
+
+    while index < len(sql):
+        char = sql[index]
+        if char.isspace():
+            index += 1
+            continue
+        if sql.startswith("--", index) or sql.startswith("/*", index):
+            index = _skip_sql_atom(sql, index)
+            continue
+        if char in "'\"`[":
+            end = _skip_sql_atom(sql, index)
+            kind = "string" if char == "'" else "quoted_identifier"
+            tokens.append({"text": sql[index:end], "kind": kind, "start": index, "end": end, "depth": depth})
+            index = end
+            continue
+        if char.isalpha() or char == "_":
+            end = index + 1
+            while end < len(sql) and (sql[end].isalnum() or sql[end] in "_$"):
+                end += 1
+            tokens.append({"text": sql[index:end], "kind": "word", "start": index, "end": end, "depth": depth})
+            index = end
+            continue
+        if char.isdigit():
+            end = index + 1
+            while end < len(sql) and (sql[end].isalnum() or sql[end] in "._+-"):
+                # A +/- belongs to a numeric literal only after an exponent marker.
+                if sql[end] in "+-" and sql[end - 1].casefold() not in {"e"}:
+                    break
+                end += 1
+            tokens.append({"text": sql[index:end], "kind": "number", "start": index, "end": end, "depth": depth})
+            index = end
+            continue
+        if char == "(":
+            tokens.append({"text": char, "kind": "symbol", "start": index, "end": index + 1, "depth": depth})
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            tokens.append({"text": char, "kind": "symbol", "start": index, "end": index + 1, "depth": depth})
+            index += 1
+            continue
+        tokens.append({"text": char, "kind": "symbol", "start": index, "end": index + 1, "depth": depth})
+        index += 1
+
+    return tokens
+
+
+def _word(token: dict) -> str:
+    return token["text"].upper() if token["kind"] == "word" else ""
+
+
+def _find_matching_parenthesis(sql: str, open_index: int) -> int | None:
+    depth = 0
+    index = open_index
+    while index < len(sql):
+        if sql.startswith("--", index) or sql.startswith("/*", index) or sql[index] in "'\"`[":
+            index = _skip_sql_atom(sql, index)
+            continue
+        if sql[index] == "(":
+            depth += 1
+        elif sql[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
+def _rewrite_sql_functions(sql: str, dialect: str) -> str:
+    """Translate only code tokens, leaving quoted strings, identifiers, and comments intact."""
+    out: list[str] = []
+    index = 0
+    date_formats = {"YEAR": "%Y", "MONTH": "%m", "DAY": "%d"}
+    tsql_names = {"ISNULL": "IFNULL", "LEN": "LENGTH"}
+
+    while index < len(sql):
+        if sql.startswith("--", index) or sql.startswith("/*", index) or sql[index] in "'\"`[":
+            end = _skip_sql_atom(sql, index)
+            out.append(sql[index:end])
+            index = end
+            continue
+
+        char = sql[index]
+        if char.isalpha() or char == "_":
+            end = index + 1
+            while end < len(sql) and (sql[end].isalnum() or sql[end] in "_$"):
+                end += 1
+            name = sql[index:end]
+            upper_name = name.upper()
+            next_code = end
+            while next_code < len(sql) and sql[next_code].isspace():
+                next_code += 1
+
+            if upper_name in date_formats and next_code < len(sql) and sql[next_code] == "(":
+                close = _find_matching_parenthesis(sql, next_code)
+                if close is not None:
+                    argument = _rewrite_sql_functions(sql[next_code + 1 : close], dialect).strip()
+                    out.append(f"CAST(strftime('{date_formats[upper_name]}', {argument}) AS INTEGER)")
+                    index = close + 1
+                    continue
+
+            if dialect == "tsql" and upper_name in tsql_names:
+                following = next_code < len(sql) and sql[next_code] == "("
+                out.append(tsql_names[upper_name] if following else name)
+            else:
+                out.append(name)
+            index = end
+            continue
+
+        out.append(char)
+        index += 1
+
+    return "".join(out)
+
+
+def _find_top_clauses(tokens: list[dict]) -> list[dict]:
+    clauses = []
+    for index, token in enumerate(tokens):
+        if _word(token) != "SELECT":
+            continue
+        cursor = index + 1
+        if cursor < len(tokens) and _word(tokens[cursor]) == "DISTINCT":
+            cursor += 1
+        if cursor >= len(tokens) or _word(tokens[cursor]) != "TOP":
+            continue
+
+        top_token = tokens[cursor]
+        cursor += 1
+        if cursor < len(tokens) and tokens[cursor]["text"] == "(":
+            cursor += 1
+            if cursor >= len(tokens) or tokens[cursor]["kind"] != "number":
+                continue
+            count_token = tokens[cursor]
+            cursor += 1
+            if cursor >= len(tokens) or tokens[cursor]["text"] != ")":
+                continue
+            end = tokens[cursor]["end"]
+        else:
+            if cursor >= len(tokens) or tokens[cursor]["kind"] != "number":
+                continue
+            count_token = tokens[cursor]
+            end = count_token["end"]
+
+        if not re.fullmatch(r"\d+", count_token["text"]):
+            continue
+        clauses.append(
+            {
+                "depth": token["depth"],
+                "start": top_token["start"],
+                "end": end,
+                "count": int(count_token["text"]),
+            }
+        )
+    return clauses
+
+
+def _prepare_sqlite_query(sql: str, dialect: str) -> str:
+    """Translate the dialect-specific syntax used by the learning curriculum to SQLite."""
+    prepared = sql.strip()
+    if dialect == "tsql":
+        tokens = _tokenize_sql(prepared)
+        top_clause = next((clause for clause in _find_top_clauses(tokens) if clause["depth"] == 0), None)
+        if top_clause:
+            last_token = tokens[-1] if tokens else None
+            insertion = (
+                last_token["start"]
+                if last_token and last_token["text"] == ";" and last_token["depth"] == 0
+                else last_token["end"] if last_token else len(prepared)
+            )
+            removal_length = top_clause["end"] - top_clause["start"]
+            without_top = prepared[: top_clause["start"]] + prepared[top_clause["end"] :]
+            if top_clause["end"] <= insertion:
+                insertion -= removal_length
+            prepared = (
+                without_top[:insertion]
+                + f" LIMIT {top_clause['count']}"
+                + without_top[insertion:]
+            )
+
+    return _rewrite_sql_functions(prepared, dialect)
+
+
+def _contains_phrase(tokens: list[dict], phrase: tuple[str, ...], top_level: bool = False) -> bool:
+    for index in range(len(tokens) - len(phrase) + 1):
+        candidate = tokens[index : index + len(phrase)]
+        if tuple(_word(token) for token in candidate) != phrase:
+            continue
+        if top_level and any(token["depth"] != 0 for token in candidate):
+            continue
+        return True
+    return False
+
+
+def _make_diagnostic(code: str, message: str, severity: str = "error") -> dict:
+    return {"code": code, "message": message, "severity": severity}
+
+
+def _analysis_result(
+    query: str,
+    dialect: str,
+    status: str,
+    explanation: str,
+    diagnostics: list[dict] | None = None,
+    concepts: list[dict] | None = None,
+    breakdown: list[dict] | None = None,
+) -> dict:
+    return {
+        "status": status,
+        "queryId": f"q-{uuid.uuid4().hex}",
+        "datasetId": DATASET_ID,
+        "dialect": dialect,
+        "concepts": concepts or [],
+        "explanation": explanation,
+        "breakdown": breakdown or [],
+        "diagnostics": diagnostics or [],
+    }
+
+
+def _unsupported_statement(query: str, dialect: str, first_word: str) -> dict:
+    statement_topics = {
+        "CREATE": ("data-types-ddl", "DDL statement"),
+        "ALTER": ("data-types-ddl", "DDL statement"),
+        "DROP": ("data-types-ddl", "DDL statement"),
+        "TRUNCATE": ("data-types-ddl", "DDL statement"),
+        "INSERT": ("dml-mutations", "INSERT statement"),
+        "UPDATE": ("dml-mutations", "UPDATE statement"),
+        "DELETE": ("dml-mutations", "DELETE statement"),
+        "MERGE": ("dml-mutations", "MERGE statement"),
+        "BEGIN": ("transactions-acid", "transaction control"),
+        "START": ("transactions-acid", "transaction control"),
+        "COMMIT": ("transactions-acid", "transaction control"),
+        "ROLLBACK": ("transactions-acid", "transaction control"),
+        "CREATEPROCEDURE": ("stored-procedures-triggers", "stored procedure"),
+        "CREATETRIGGER": ("stored-procedures-triggers", "trigger"),
+    }
+    slug, label = statement_topics.get(first_word, ("", f"{first_word or 'SQL'} statement"))
+    concept = {"id": slug or "unsupported-sql", "label": label.upper()}
+    if slug:
+        concept["topicSlug"] = slug
+    message = (
+        "Live execution is restricted to read-only SELECT, CTE SELECT, and EXPLAIN queries. "
+        "DDL, DML, stored procedures, triggers, and transaction commands are available as "
+        "learning topics but are not run against the shared sample database."
+    )
+    return _analysis_result(
+        query,
+        dialect,
+        "unsupported",
+        message,
+        [_make_diagnostic("SANDBOX_READ_ONLY_MODE", message, "warning")],
+        [concept],
+        [
+            {
+                "id": "statement-1",
+                "sourceText": query.strip().splitlines()[0][:240],
+                "title": label,
+                "explanation": message,
+            }
         ],
-        "example": {
-            "id": "ex-select-1",
-            "title": "List student names and CGPAs",
-            "datasetId": DATASET_ID,
-            "queryByDialect": {
-                "mysql": "SELECT Name, CGPA FROM Student;",
-                "tsql": "SELECT Name, CGPA FROM Student;",
-            },
-            "explanation": "Projects Name and CGPA for every row in Student.",
-        },
-        "variations": ["SELECT * FROM Student;", "SELECT StudentID, Name, Email FROM Student;"],
-        "relatedSlugs": ["where", "order-by"],
-    },
-    {
-        "slug": "where",
-        "title": "WHERE Row Filtering",
-        "category": "Stage 1: Foundations",
-        "difficulty": "Beginner",
-        "summary": "Filter rows using comparison operators (=, >, <, >=, <=, <>) and AND/OR logic.",
-        "prerequisites": ["select"],
-        "overview": "WHERE evaluates a boolean predicate per row before projection and discards rows that do not match.",
-        "whyItExists": "Allows isolating specific records instead of scanning and returning entire tables.",
-        "syntaxByDialect": {
-            "mysql": "SELECT col1 FROM TableName WHERE condition;",
-            "tsql": "SELECT col1 FROM TableName WHERE condition;",
-        },
-        "components": [
-            {"token": "WHERE", "meaning": "Filters candidate rows based on boolean predicates."},
-        ],
-        "example": {
-            "id": "ex-where-1",
-            "title": "Students with CGPA above 3.42",
-            "datasetId": DATASET_ID,
-            "queryByDialect": {
-                "mysql": "SELECT Name, CGPA FROM Student WHERE CGPA > 3.42;",
-                "tsql": "SELECT Name, CGPA FROM Student WHERE CGPA > 3.42;",
-            },
-            "explanation": "Filters Student rows where CGPA strictly exceeds 3.42.",
-        },
-        "variations": ["SELECT * FROM Course WHERE Credit >= 3.0;"],
-        "relatedSlugs": ["select", "pattern-range-filtering"],
-    },
-    {
-        "slug": "order-by",
-        "title": "ORDER BY & Row Caps (LIMIT / TOP)",
-        "category": "Stage 1: Foundations",
-        "difficulty": "Beginner",
-        "summary": "Sort query output ascending or descending and cap the number of returned rows.",
-        "prerequisites": ["select"],
-        "overview": "ORDER BY sorts rows after filtering; MySQL caps rows with LIMIT N while T-SQL uses SELECT TOP N.",
-        "whyItExists": "Relational tables have no guaranteed physical order unless explicitly sorted.",
-        "syntaxByDialect": {
-            "mysql": "SELECT Name, CGPA FROM Student ORDER BY CGPA DESC LIMIT 3;",
-            "tsql": "SELECT TOP 3 Name, CGPA FROM Student ORDER BY CGPA DESC;",
-        },
-        "components": [
-            {"token": "ORDER BY", "meaning": "Sorts result rows by one or more expressions."},
-            {"token": "LIMIT / TOP", "meaning": "Caps the maximum number of returned rows."},
-        ],
-        "example": {
-            "id": "ex-order-1",
-            "title": "Top 3 highest CGPA students",
-            "datasetId": DATASET_ID,
-            "queryByDialect": {
-                "mysql": "SELECT Name, CGPA FROM Student ORDER BY CGPA DESC LIMIT 3;",
-                "tsql": "SELECT TOP 3 Name, CGPA FROM Student ORDER BY CGPA DESC;",
-            },
-            "explanation": "Sorts students by CGPA descending and keeps the top 3 rows.",
-        },
-        "variations": ["SELECT Name FROM Student ORDER BY Name ASC;"],
-        "relatedSlugs": ["select", "where"],
-    },
-    {
-        "slug": "joins",
-        "title": "INNER & LEFT JOIN",
-        "category": "Stage 3: Multi-Table Joins",
-        "difficulty": "Intermediate",
-        "summary": "Combine related rows across tables using foreign key equality predicates.",
-        "prerequisites": ["select", "where"],
-        "overview": "INNER JOIN keeps matching pairs across both tables; LEFT JOIN preserves all left rows with NULLs when unmatched.",
-        "whyItExists": "Normalized schemas split entities across tables to eliminate redundancy.",
-        "syntaxByDialect": {
-            "mysql": "SELECT s.Name, d.DepartmentName FROM Student s INNER JOIN Department d ON s.DepartmentID = d.DepartmentID;",
-            "tsql": "SELECT s.Name, d.DepartmentName FROM Student s INNER JOIN Department d ON s.DepartmentID = d.DepartmentID;",
-        },
-        "components": [
-            {"token": "INNER JOIN ... ON", "meaning": "Matches rows satisfying the join key equality."},
-        ],
-        "example": {
-            "id": "ex-join-1",
-            "title": "Students with their Department names",
-            "datasetId": DATASET_ID,
-            "queryByDialect": {
-                "mysql": "SELECT s.Name, d.DepartmentName FROM Student s INNER JOIN Department d ON s.DepartmentID = d.DepartmentID;",
-                "tsql": "SELECT s.Name, d.DepartmentName FROM Student s INNER JOIN Department d ON s.DepartmentID = d.DepartmentID;",
-            },
-            "explanation": "Joins Student and Department on DepartmentID.",
-        },
-        "variations": ["SELECT s.Name, d.DepartmentName FROM Student s LEFT JOIN Department d ON s.DepartmentID = d.DepartmentID;"],
-        "relatedSlugs": ["select", "group-by-having"],
-    },
-    {
-        "slug": "group-by-having",
-        "title": "GROUP BY, Aggregates & HAVING",
-        "category": "Stage 2: Aggregation",
-        "difficulty": "Intermediate",
-        "summary": "Bucket rows by key and compute COUNT, SUM, AVG, MIN, and MAX per group.",
-        "prerequisites": ["where"],
-        "overview": "GROUP BY collapses rows sharing identical key values into summary buckets, filtered afterward by HAVING.",
-        "whyItExists": "Enables per-category analytics such as average CGPA per department.",
-        "syntaxByDialect": {
-            "mysql": "SELECT DepartmentID, COUNT(*) AS Total, AVG(CGPA) AS AvgCGPA FROM Student GROUP BY DepartmentID;",
-            "tsql": "SELECT DepartmentID, COUNT(*) AS Total, AVG(CGPA) AS AvgCGPA FROM Student GROUP BY DepartmentID;",
-        },
-        "components": [
-            {"token": "GROUP BY", "meaning": "Partitions rows into distinct groups."},
-            {"token": "HAVING", "meaning": "Filters aggregated groups after calculation."},
-        ],
-        "example": {
-            "id": "ex-group-1",
-            "title": "Student count and average CGPA per department",
-            "datasetId": DATASET_ID,
-            "queryByDialect": {
-                "mysql": "SELECT DepartmentID, COUNT(*) AS StudentCount, ROUND(AVG(CGPA), 2) AS AvgCGPA FROM Student GROUP BY DepartmentID;",
-                "tsql": "SELECT DepartmentID, COUNT(*) AS StudentCount, ROUND(AVG(CGPA), 2) AS AvgCGPA FROM Student GROUP BY DepartmentID;",
-            },
-            "explanation": "Groups Student rows by DepartmentID and aggregates counts and average CGPA.",
-        },
-        "variations": [],
-        "relatedSlugs": ["where", "joins"],
-    },
-]
+    )
+
+
+def _clause_occurrences(tokens: list[dict], phrases: list[tuple[str, ...]]) -> list[dict]:
+    occurrences: list[dict] = []
+    for phrase in phrases:
+        for index in range(len(tokens) - len(phrase) + 1):
+            candidate = tokens[index : index + len(phrase)]
+            if tuple(_word(token) for token in candidate) != phrase:
+                continue
+            if any(token["depth"] != 0 for token in candidate):
+                continue
+            occurrences.append(
+                {"phrase": phrase, "start": candidate[0]["start"], "end": candidate[-1]["end"]}
+            )
+    return sorted(occurrences, key=lambda item: item["start"])
+
+
+def _build_breakdown(query: str, tokens: list[dict]) -> list[dict]:
+    breakdown: list[dict] = []
+    if not tokens:
+        return breakdown
+
+    statement_end = next(
+        (token["start"] for token in tokens if token["text"] == ";" and token["depth"] == 0),
+        len(query),
+    )
+    top_select = next(
+        (token for token in tokens if _word(token) == "SELECT" and token["depth"] == 0),
+        None,
+    )
+    first_word = _word(tokens[0])
+    if first_word == "WITH" and top_select:
+        source = query[tokens[0]["start"] : top_select["start"]].strip()
+        if source:
+            breakdown.append(
+                {
+                    "id": "with-clause",
+                    "sourceText": source,
+                    "title": "Define a common table expression",
+                    "explanation": "Names an intermediate result that the main SELECT can query.",
+                }
+            )
+
+    if top_select:
+        phrases = [("FROM",), ("WHERE",), ("GROUP", "BY"), ("HAVING",), ("ORDER", "BY"), ("LIMIT",), ("UNION",), ("INTERSECT",), ("EXCEPT",)]
+        clauses = [
+            occurrence
+            for occurrence in _clause_occurrences(tokens, phrases)
+            if occurrence["start"] > top_select["start"] and occurrence["start"] < statement_end
+        ]
+        starts = [{"phrase": ("SELECT",), "start": top_select["start"], "end": top_select["end"]}, *clauses]
+        for index, item in enumerate(starts):
+            next_start = starts[index + 1]["start"] if index + 1 < len(starts) else statement_end
+            source = query[item["start"] : next_start].strip().rstrip(";").strip()
+            phrase = item["phrase"]
+            if not source:
+                continue
+            if phrase == ("SELECT",):
+                title, explanation = "Project output columns", "Chooses the expressions that appear in each result row."
+                item_id = "select-clause"
+            elif phrase == ("FROM",):
+                title, explanation = "Read source relations", "Chooses the input table or view; JOIN clauses can combine related rows."
+                item_id = "from-clause"
+            elif phrase == ("WHERE",):
+                title, explanation = "Filter candidate rows", "Keeps rows that satisfy the row-level predicate."
+                item_id = "where-clause"
+            elif phrase == ("GROUP", "BY"):
+                title, explanation = "Group rows", "Forms groups used by aggregate expressions."
+                item_id = "group-by-clause"
+            elif phrase == ("HAVING",):
+                title, explanation = "Filter groups", "Applies a predicate after aggregation."
+                item_id = "having-clause"
+            elif phrase == ("ORDER", "BY"):
+                title, explanation = "Sort result rows", "Defines the requested ordering of the returned rows."
+                item_id = "order-by-clause"
+            elif phrase == ("LIMIT",):
+                title, explanation = "Limit returned rows", "Caps the result size using the active dialect's row-limit syntax."
+                item_id = "limit-clause"
+            else:
+                title, explanation = "Combine result sets", "Combines compatible query results using a set operator."
+                item_id = f"set-{phrase[0].casefold()}-clause"
+            breakdown.append(
+                {
+                    "id": item_id,
+                    "sourceText": source,
+                    "title": title,
+                    "explanation": explanation,
+                }
+            )
+
+    join_token = next(
+        (token for token in tokens if _word(token) == "JOIN" and token["start"] < statement_end),
+        None,
+    )
+    if join_token:
+        prior = next((token for token in reversed(tokens) if token["end"] <= join_token["start"]), None)
+        join_start = prior["start"] if prior and _word(prior) in {"INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER"} else join_token["start"]
+        end = next(
+            (token["start"] for token in tokens if token["start"] > join_token["end"] and _word(token) in {"WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT"}),
+            statement_end,
+        )
+        breakdown.append(
+            {
+                "id": "join-clause",
+                "sourceText": query[join_start:end].strip().rstrip(";").strip(),
+                "title": "Combine related tables",
+                "explanation": "Matches rows from more than one relation using the join condition.",
+            }
+        )
+
+    return breakdown
+
+
+def _build_concepts(query: str, tokens: list[dict]) -> list[dict]:
+    concepts: list[dict] = []
+    seen: set[str] = set()
+
+    def add(slug: str, label: str) -> None:
+        if slug in seen:
+            return
+        seen.add(slug)
+        concepts.append({"id": slug, "label": label, "topicSlug": slug})
+
+    if any(_word(token) == "SELECT" for token in tokens):
+        add("select", "SELECT")
+    words = [_word(token) for token in tokens]
+    if words and words[0] == "WITH":
+        recursive = "RECURSIVE" in words or _contains_phrase(tokens, ("UNION", "ALL"))
+        add("recursive-ctes" if recursive else "ctes", "RECURSIVE CTE" if recursive else "WITH CTE")
+    if any(_word(token) == "DISTINCT" for token in tokens):
+        add("distinct-aliases", "DISTINCT / ALIASES")
+    if any(_word(token) == "WHERE" for token in tokens):
+        add("where", "WHERE")
+    if any(_word(token) == "JOIN" for token in tokens):
+        add("joins", "JOIN")
+    if _contains_phrase(tokens, ("GROUP", "BY")):
+        add("group-by-having", "GROUP BY / HAVING")
+    if any(_word(token) in {"COUNT", "SUM", "AVG", "MIN", "MAX"} for token in tokens):
+        add("aggregate-functions", "AGGREGATE FUNCTIONS")
+    if any(_word(token) == "OVER" for token in tokens):
+        add("window-ranking", "WINDOW FUNCTIONS")
+    if _contains_phrase(tokens, ("ORDER", "BY")) or any(
+        clause["depth"] == 0 for clause in _find_top_clauses(tokens)
+    ) or any(_word(token) == "LIMIT" for token in tokens):
+        add("order-by", "ORDER BY / ROW LIMIT")
+    if any(_word(token) == "CASE" for token in tokens):
+        add("case-expressions", "CASE")
+    if any(_word(token) == "EXISTS" for token in tokens):
+        add("correlated-subqueries-exists", "EXISTS SUBQUERY")
+    elif sum(1 for token in tokens if _word(token) == "SELECT") > 1:
+        add("scalar-in-subqueries", "SUBQUERY")
+    if any(_word(token) in {"UNION", "INTERSECT", "EXCEPT"} for token in tokens):
+        add("set-operations", "SET OPERATORS")
+    if any(_word(token) in {"YEAR", "MONTH", "DAY", "DATE", "DATETIME", "STRFTIME"} for token in tokens):
+        add("date-time-functions", "DATE / TIME FUNCTIONS")
+    if any(_word(token) in {"UPPER", "LOWER", "ROUND", "ABS", "LENGTH", "LEN"} for token in tokens):
+        add("string-numeric-functions", "STRING / NUMERIC FUNCTIONS")
+    if any(_word(token) in {"COALESCE", "IFNULL", "ISNULL", "NULLIF"} for token in tokens):
+        add("null-handling-functions", "NULL HANDLING")
+    if words and words[0] == "EXPLAIN":
+        add("indexes-explain", "EXPLAIN PLAN")
+
+    return concepts
+
+
+def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
+    raw = query.strip()
+    tokens = _tokenize_sql(raw)
+    if not tokens:
+        return _analysis_result(
+            query,
+            dialect,
+            "incomplete",
+            "Waiting for a SQL query.",
+            [_make_diagnostic("EMPTY_QUERY", "Start typing a SELECT query or choose a quick example.", "info")],
+        )
+
+    words = [_word(token) for token in tokens if token["kind"] == "word"]
+    first_word = words[0] if words else ""
+    if first_word == "CREATE" and len(words) > 1:
+        if words[1] in {"PROCEDURE", "PROC"}:
+            first_word = "CREATEPROCEDURE"
+        elif words[1] == "TRIGGER":
+            first_word = "CREATETRIGGER"
+    mutation_words = {
+        "CREATE", "ALTER", "DROP", "TRUNCATE", "INSERT", "UPDATE", "DELETE", "MERGE",
+        "BEGIN", "START", "COMMIT", "ROLLBACK", "CREATEPROCEDURE", "CREATETRIGGER",
+    }
+    if first_word in mutation_words:
+        return _unsupported_statement(raw, dialect, first_word)
+
+    if first_word == "EXPLAIN":
+        explain_words = words[1:]
+        if explain_words[:2] == ["QUERY", "PLAN"]:
+            explain_words = explain_words[2:]
+        if not explain_words or explain_words[0] not in {"SELECT", "WITH"}:
+            return _unsupported_statement(raw, dialect, "EXPLAIN")
+    elif first_word not in {"SELECT", "WITH"}:
+        return _unsupported_statement(raw, dialect, first_word)
+
+    if dialect == "mysql" and _find_top_clauses(tokens):
+        message = "MySQL does not support SELECT TOP. Use LIMIT N at the end instead."
+        return _analysis_result(
+            raw,
+            dialect,
+            "syntax_error",
+            message,
+            [_make_diagnostic("DIALECT_TOP_IN_MYSQL", message)],
+        )
+    if dialect == "tsql" and any(_word(token) == "LIMIT" for token in tokens):
+        message = "T-SQL does not support LIMIT. Use SELECT TOP N ... instead."
+        return _analysis_result(
+            raw,
+            dialect,
+            "syntax_error",
+            message,
+            [_make_diagnostic("DIALECT_LIMIT_IN_TSQL", message)],
+        )
+    if dialect == "tsql" and first_word == "EXPLAIN":
+        message = "T-SQL does not use the MySQL EXPLAIN statement; inspect the SQL Server execution plan instead."
+        return _analysis_result(
+            raw,
+            dialect,
+            "syntax_error",
+            message,
+            [_make_diagnostic("DIALECT_EXPLAIN_IN_TSQL", message)],
+        )
+    if dialect == "tsql" and first_word == "WITH" and len(words) > 1 and words[1] == "RECURSIVE":
+        message = "T-SQL recursive CTEs use WITH without the RECURSIVE keyword."
+        return _analysis_result(
+            raw,
+            dialect,
+            "syntax_error",
+            message,
+            [_make_diagnostic("DIALECT_RECURSIVE_KEYWORD_IN_TSQL", message)],
+        )
+    if dialect == "mysql" and (
+        _contains_phrase(tokens, ("FULL", "OUTER", "JOIN"))
+        or _contains_phrase(tokens, ("FULL", "JOIN"))
+    ):
+        message = "MySQL does not support FULL OUTER JOIN directly; use LEFT/RIGHT joins with a set operation."
+        return _analysis_result(
+            raw,
+            dialect,
+            "syntax_error",
+            message,
+            [_make_diagnostic("DIALECT_FULL_JOIN_IN_MYSQL", message)],
+        )
+    if dialect == "mysql" and any(
+        token["kind"] == "quoted_identifier" and token["text"].startswith("[")
+        for token in tokens
+    ):
+        message = "MySQL uses backticks for quoted identifiers; square-bracket identifiers are T-SQL syntax."
+        return _analysis_result(
+            raw,
+            dialect,
+            "syntax_error",
+            message,
+            [_make_diagnostic("DIALECT_BRACKET_IDENTIFIER_IN_MYSQL", message)],
+        )
+    if dialect == "tsql" and any(
+        token["kind"] == "quoted_identifier" and token["text"].startswith("`")
+        for token in tokens
+    ):
+        message = "T-SQL uses square brackets or quoted identifiers, not MySQL backticks."
+        return _analysis_result(
+            raw,
+            dialect,
+            "syntax_error",
+            message,
+            [_make_diagnostic("DIALECT_BACKTICK_IDENTIFIER_IN_TSQL", message)],
+        )
+
+    sqlite_sql = _prepare_sqlite_query(raw, dialect)
+    try:
+        validate_read_only_query(sqlite_sql)
+    except ValueError as exc:
+        return _analysis_result(raw, dialect, "syntax_error", str(exc), [_make_diagnostic("INVALID_QUERY", str(exc))])
+    except sqlite3.Error as exc:
+        error_message = str(exc)
+        lowered = error_message.casefold()
+        if "not authorized" in lowered or "prohibited" in lowered:
+            return _analysis_result(
+                raw,
+                dialect,
+                "unsupported",
+                "This query uses a statement, relation, or SQL function that is not permitted in the read-only learning sandbox.",
+                [_make_diagnostic("SANDBOX_READ_ONLY_MODE", "Only read-only queries over the university sample schema and supported functions can be analyzed.", "warning")],
+            )
+        if "no such table" in lowered or "no such column" in lowered or "ambiguous column" in lowered:
+            status = "semantic_error"
+            code = "UNKNOWN_IDENTIFIER"
+        elif "interrupted" in lowered:
+            status = "unsupported"
+            code = "QUERY_TIMEOUT"
+            error_message = "Query analysis exceeded the execution time limit."
+        else:
+            status = "syntax_error"
+            code = "SQL_SYNTAX_ERROR"
+        return _analysis_result(raw, dialect, status, error_message, [_make_diagnostic(code, error_message)])
+
+    concepts = _build_concepts(raw, tokens)
+    breakdown = _build_breakdown(raw, tokens)
+    dialect_label = "MySQL" if dialect == "mysql" else "T-SQL"
+    return _analysis_result(
+        raw,
+        dialect,
+        "valid",
+        f"Valid {dialect_label} read-only query verified against the {DATASET_NAME} schema.",
+        concepts=concepts,
+        breakdown=breakdown,
+    )
 
 
 # ---------------------------------------------------------------------------
-# Internal Helpers for v2 Schema, Analysis, and Dialect Execution
+# API request validation and response helpers
 # ---------------------------------------------------------------------------
+def _api_error(code: str, message: str, status_code: int):
+    return jsonify({"status": "error", "error": {"code": code, "message": message}}), status_code
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return _api_error("REQUEST_TOO_LARGE", "Request payload is too large.", 413)
+
+
+def _read_query_payload():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return None, _api_error("INVALID_JSON", "Send a JSON object with query, dialect, and datasetId.", 400)
+
+    query = data.get("query")
+    dialect = data.get("dialect")
+    dataset_id = data.get("datasetId")
+    if not isinstance(query, str):
+        return None, _api_error("INVALID_QUERY", "The query field must be a string.", 400)
+    if len(query) > MAX_QUERY_LENGTH:
+        return None, _api_error("QUERY_TOO_LONG", f"Queries must be at most {MAX_QUERY_LENGTH} characters.", 413)
+    if dialect not in DIALECTS:
+        return None, _api_error("INVALID_DIALECT", "Dialect must be either 'mysql' or 'tsql'.", 400)
+    if not isinstance(dataset_id, str):
+        return None, _api_error("INVALID_DATASET", "The datasetId field must be a string.", 400)
+    if dataset_id != DATASET_ID:
+        return None, _api_error("UNKNOWN_DATASET", f'Unknown dataset "{dataset_id}".', 404)
+
+    return {"query": query, "dialect": dialect, "datasetId": dataset_id}, None
+
+
 def _fetch_live_schema() -> dict:
     conn = get_connection()
     cursor = conn.cursor()
@@ -237,556 +726,206 @@ def _fetch_live_schema() -> dict:
         )
         relations = cursor.fetchall()
         tables = []
-        for rel in relations:
-            rel_name = rel["name"]
-            rel_type = rel["type"]
-            safe_name = rel_name.replace('"', '""')
+        for relation in relations:
+            relation_name = relation["name"]
+            relation_type = relation["type"]
+            safe_name = relation_name.replace('"', '""')
 
             cursor.execute(f'PRAGMA foreign_key_list("{safe_name}")')
-            fk_map = {
-                fk["from"]: f'{fk["table"]}.{fk["to"]}'
-                for fk in cursor.fetchall()
+            foreign_keys = {
+                foreign_key["from"]: f'{foreign_key["table"]}.{foreign_key["to"]}'
+                for foreign_key in cursor.fetchall()
             }
-
             cursor.execute(f'PRAGMA table_info("{safe_name}")')
-            cols = []
-            for col in cursor.fetchall():
-                col_name = col["name"]
-                col_entry = {
-                    "name": col_name,
-                    "dataType": col["type"] or "TEXT",
-                    "nullable": not bool(col["notnull"]),
-                    "description": f"{col_name} ({col['type'] or 'TEXT'})",
-                    "isPrimaryKey": bool(col["pk"]),
+            columns = []
+            for column in cursor.fetchall():
+                column_name = column["name"]
+                entry = {
+                    "name": column_name,
+                    "dataType": column["type"] or "TEXT",
+                    "nullable": not bool(column["notnull"]),
+                    "description": f"{column_name} ({column['type'] or 'TEXT'})",
+                    "isPrimaryKey": bool(column["pk"]),
                 }
-                if col_name in fk_map:
-                    col_entry["references"] = fk_map[col_name]
-                cols.append(col_entry)
+                if column_name in foreign_keys:
+                    entry["references"] = foreign_keys[column_name]
+                columns.append(entry)
 
             tables.append(
                 {
-                    "name": rel_name,
+                    "name": relation_name,
                     "description": (
-                        f"Database view {rel_name}"
-                        if rel_type == "view"
-                        else f"University sample table {rel_name}"
+                        "Virtual view of students with CGPA >= 3.50"
+                        if relation_type == "view"
+                        else f"University sample table {relation_name}"
                     ),
-                    "columns": cols,
+                    "columns": columns,
                 }
             )
+
         return {
             "datasetId": DATASET_ID,
-            "name": "University Sample Database",
-            "description": "Live SQLite academic schema with departments, students, courses, enrollments, and teachers.",
+            "name": DATASET_NAME,
+            "description": DATASET_DESCRIPTION,
             "tables": tables,
         }
     finally:
         conn.close()
 
 
-def _prepare_sqlite_query(sql: str, dialect: str) -> str:
-    """Translate MySQL/T-SQL scalar and row-cap syntax into SQLite-compatible SQL."""
-    cleaned = sql.strip().rstrip(";").strip()
-
-    # Translate YEAR(), MONTH(), DAY() into SQLite strftime equivalents
-    cleaned = re.sub(
-        r"\bYEAR\s*\(([^()]+)\)",
-        r"CAST(strftime('%Y', \1) AS INTEGER)",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(
-        r"\bMONTH\s*\(([^()]+)\)",
-        r"CAST(strftime('%m', \1) AS INTEGER)",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(
-        r"\bDAY\s*\(([^()]+)\)",
-        r"CAST(strftime('%d', \1) AS INTEGER)",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-
-    if dialect == "tsql":
-        cleaned = re.sub(r"\bISNULL\s*\(", "IFNULL(", cleaned, flags=re.IGNORECASE)
-        cleaned = re.sub(r"\bLEN\s*\(", "LENGTH(", cleaned, flags=re.IGNORECASE)
-        top_match = re.match(
-            r"^SELECT\s+(DISTINCT\s+)?TOP\s+(\d+)\s+(.+)$",
-            cleaned,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-        if top_match:
-            distinct_kw = top_match.group(1) or ""
-            limit_num = top_match.group(2)
-            rest = top_match.group(3)
-            if not re.search(r"\bLIMIT\s+\d+\s*$", rest, flags=re.IGNORECASE):
-                cleaned = f"SELECT {distinct_kw}{rest} LIMIT {limit_num}"
-
-    return cleaned
-
-
-def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
-    raw = (query or "").strip()
-    if not raw:
-        return {
-            "status": "incomplete",
-            "queryId": f"q-{int(datetime.now().timestamp() * 1000)}",
-            "datasetId": dataset_id,
-            "dialect": dialect,
-            "concepts": [],
-            "explanation": "Waiting for a SQL query.",
-            "breakdown": [],
-            "diagnostics": [
-                {
-                    "code": "EMPTY_QUERY",
-                    "message": "Start typing a SELECT query or choose a quick example.",
-                    "severity": "info",
-                }
-            ],
-        }
-
-    no_semi = re.sub(r";+\s*$", "", raw).strip()
-    first_word = no_semi.split()[0].upper() if no_semi.split() else ""
-
-    # Handle DDL, DML, and multi-line Transaction blocks in Read-Only Sandbox Inspection Mode
-    if first_word in {
-        "CREATE",
-        "ALTER",
-        "DROP",
-        "INSERT",
-        "UPDATE",
-        "DELETE",
-        "TRUNCATE",
-        "BEGIN",
-        "START",
-        "COMMIT",
-        "ROLLBACK",
-    }:
-        is_tx = first_word in {"BEGIN", "START", "COMMIT", "ROLLBACK"}
-        return {
-            "status": "unsupported",
-            "queryId": f"q-{int(datetime.now().timestamp() * 1000)}",
-            "datasetId": dataset_id,
-            "dialect": dialect,
-            "concepts": [
-                {
-                    "id": "transactions-acid" if is_tx else "dml-ddl",
-                    "label": f"TRANSACTION / {first_word}" if is_tx else f"DDL / DML ({first_word})",
-                    "topicSlug": "transactions-acid" if is_tx else "dml-mutations",
-                }
-            ],
-            "explanation": f"Parsed {first_word} statement in Read-Only Sandbox Inspection Mode.",
-            "breakdown": [
-                {
-                    "id": "stmt-1",
-                    "sourceText": no_semi.splitlines()[0],
-                    "title": "Atomic Transaction Control" if is_tx else f"{first_word} Statement",
-                    "explanation": "Live execution in the public sandbox is restricted to read-only SELECT and EXPLAIN queries.",
-                }
-            ],
-            "diagnostics": [
-                {
-                    "code": "SANDBOX_READ_ONLY_MODE",
-                    "message": "Sandbox Inspection Mode: Live execution is restricted to read-only SELECT and EXPLAIN queries.",
-                    "severity": "warning",
-                }
-            ],
-        }
-
-    if ";" in no_semi:
-        return {
-            "status": "unsupported",
-            "queryId": f"q-{int(datetime.now().timestamp() * 1000)}",
-            "datasetId": dataset_id,
-            "dialect": dialect,
-            "concepts": [],
-            "explanation": "Multiple statements are blocked.",
-            "breakdown": [],
-            "diagnostics": [
-                {
-                    "code": "MULTIPLE_STATEMENTS",
-                    "message": "Only one SQL query is allowed at a time.",
-                    "severity": "error",
-                }
-            ],
-        }
-
-    if first_word not in {"SELECT", "WITH", "EXPLAIN"}:
-        return {
-            "status": "syntax_error",
-            "queryId": f"q-{int(datetime.now().timestamp() * 1000)}",
-            "datasetId": dataset_id,
-            "dialect": dialect,
-            "concepts": [],
-            "explanation": "Queries must start with SELECT, WITH, or EXPLAIN.",
-            "breakdown": [],
-            "diagnostics": [
-                {
-                    "code": "EXPECTED_SELECT",
-                    "message": "Queries must start with SELECT, WITH, or EXPLAIN.",
-                    "severity": "error",
-                }
-            ],
-        }
-
-    if dialect == "tsql" and re.search(r"\bLIMIT\s+\d+\s*$", no_semi, flags=re.IGNORECASE):
-        return {
-            "status": "syntax_error",
-            "queryId": f"q-{int(datetime.now().timestamp() * 1000)}",
-            "datasetId": dataset_id,
-            "dialect": dialect,
-            "concepts": [],
-            "explanation": "T-SQL uses SELECT TOP N instead of LIMIT N.",
-            "breakdown": [],
-            "diagnostics": [
-                {
-                    "code": "DIALECT_LIMIT_IN_TSQL",
-                    "message": "T-SQL does not support LIMIT. Use SELECT TOP N ... instead.",
-                    "severity": "error",
-                }
-            ],
-        }
-
-    if dialect == "mysql" and re.search(r"^SELECT\s+(?:DISTINCT\s+)?TOP\s+\d+\b", no_semi, flags=re.IGNORECASE):
-        return {
-            "status": "syntax_error",
-            "queryId": f"q-{int(datetime.now().timestamp() * 1000)}",
-            "datasetId": dataset_id,
-            "dialect": dialect,
-            "concepts": [],
-            "explanation": "MySQL uses LIMIT N at the end instead of SELECT TOP N.",
-            "breakdown": [],
-            "diagnostics": [
-                {
-                    "code": "DIALECT_TOP_IN_MYSQL",
-                    "message": "MySQL does not support SELECT TOP. Use LIMIT N at the end instead.",
-                    "severity": "error",
-                }
-            ],
-        }
-
-    # Validate against SQLite's query planner (EXPLAIN QUERY PLAN) without modifying data
-    sqlite_sql = _prepare_sqlite_query(no_semi, dialect)
-    plan_sql = (
-        sqlite_sql
-        if re.match(r"^EXPLAIN\b", sqlite_sql, flags=re.IGNORECASE)
-        else f"EXPLAIN QUERY PLAN {sqlite_sql}"
-    )
-
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
-        cursor.execute(plan_sql)
-        cursor.fetchall()
-    except Exception as exc:
-        err_msg = str(exc)
-        is_semantic = "no such table" in err_msg.lower() or "no such column" in err_msg.lower()
-        return {
-            "status": "semantic_error" if is_semantic else "syntax_error",
-            "queryId": f"q-{int(datetime.now().timestamp() * 1000)}",
-            "datasetId": dataset_id,
-            "dialect": dialect,
-            "concepts": [],
-            "explanation": err_msg,
-            "breakdown": [],
-            "diagnostics": [
-                {
-                    "code": "UNKNOWN_IDENTIFIER" if is_semantic else "SQL_SYNTAX_ERROR",
-                    "message": err_msg,
-                    "severity": "error",
-                }
-            ],
-        }
-    finally:
-        conn.close()
-
-    # Build detected SQL concepts and clause breakdown
-    concepts = [{"id": "select", "label": "SELECT", "topicSlug": "select"}]
-    breakdown = []
-
-    if re.match(r"^WITH\b", no_semi, flags=re.IGNORECASE):
-        is_rec = bool(re.search(r"\bUNION\s+ALL\b", no_semi, flags=re.IGNORECASE))
-        concepts.append(
-            {
-                "id": "recursive-ctes" if is_rec else "ctes",
-                "label": "RECURSIVE CTE" if is_rec else "WITH CTE",
-                "topicSlug": "recursive-ctes" if is_rec else "ctes",
-            }
-        )
-
-    from_match = re.search(r"\bFROM\s+([a-zA-Z0-9_]+)", no_semi, flags=re.IGNORECASE)
-    if from_match:
-        breakdown.append(
-            {
-                "id": "from-clause",
-                "sourceText": f"FROM {from_match.group(1)}",
-                "title": "Read source relation",
-                "explanation": f"Reads candidate rows from {from_match.group(1)}.",
-            }
-        )
-
-    if re.search(r"\bJOIN\b", no_semi, flags=re.IGNORECASE):
-        concepts.append({"id": "joins", "label": "JOIN", "topicSlug": "joins"})
-        breakdown.append(
-            {
-                "id": "join-clause",
-                "sourceText": "JOIN ... ON ...",
-                "title": "Combine related tables",
-                "explanation": "Matches rows across tables using the ON key condition.",
-            }
-        )
-
-    where_match = re.search(
-        r"\bWHERE\s+(.+?)(?=\bGROUP\s+BY\b|\bHAVING\b|\bORDER\s+BY\b|\bLIMIT\b|$)",
-        no_semi,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if where_match:
-        concepts.append({"id": "where", "label": "WHERE", "topicSlug": "where"})
-        breakdown.append(
-            {
-                "id": "where-clause",
-                "sourceText": f"WHERE {where_match.group(1).strip()}",
-                "title": "Filter candidate rows",
-                "explanation": f"Keeps rows matching {where_match.group(1).strip()}.",
-            }
-        )
-
-    if re.search(r"\bOVER\s*\(", no_semi, flags=re.IGNORECASE):
-        concepts.append({"id": "window-ranking", "label": "WINDOW FUNCTION", "topicSlug": "window-ranking"})
-
-    if re.search(r"\b(COUNT|SUM|AVG|MIN|MAX)\s*\(", no_semi, flags=re.IGNORECASE):
-        concepts.append({"id": "aggregate-functions", "label": "AGGREGATES", "topicSlug": "group-by-having"})
-
-    if re.search(r"\bGROUP\s+BY\b", no_semi, flags=re.IGNORECASE):
-        concepts.append({"id": "group-by-having", "label": "GROUP BY", "topicSlug": "group-by-having"})
-
-    select_match = re.search(r"\bSELECT\s+(.+?)\s+FROM\b", no_semi, flags=re.IGNORECASE | re.DOTALL)
-    if select_match:
-        breakdown.append(
-            {
-                "id": "select-clause",
-                "sourceText": f"SELECT {select_match.group(1).strip()}",
-                "title": "Project output columns",
-                "explanation": f"Projects {select_match.group(1).strip()} into the final result table.",
-            }
-        )
-
-    order_match = re.search(r"\bORDER\s+BY\s+(.+?)(?=\bLIMIT\b|$)", no_semi, flags=re.IGNORECASE | re.DOTALL)
-    if order_match:
-        concepts.append({"id": "order-by", "label": "ORDER BY", "topicSlug": "order-by"})
-        breakdown.append(
-            {
-                "id": "order-clause",
-                "sourceText": f"ORDER BY {order_match.group(1).strip()}",
-                "title": "Sort output rows",
-                "explanation": f"Sorts results by {order_match.group(1).strip()}.",
-            }
-        )
-
-    return {
-        "status": "valid",
-        "queryId": f"q-{int(datetime.now().timestamp() * 1000)}",
-        "datasetId": dataset_id,
-        "dialect": dialect,
-        "concepts": concepts,
-        "explanation": f"Valid {dialect.upper()} query verified against the live SQLite schema.",
-        "breakdown": breakdown,
-        "diagnostics": [],
-    }
-
-
 # ---------------------------------------------------------------------------
-# v2 Frontend Routes (Used by explorerApi.ts)
+# v2 frontend endpoints
 # ---------------------------------------------------------------------------
-@app.route("/api/topics", methods=["GET"])
+@app.get("/api/topics")
 def api_get_topics():
-    summaries = [
-        {
-            "slug": t["slug"],
-            "title": t["title"],
-            "category": t["category"],
-            "difficulty": t["difficulty"],
-            "summary": t["summary"],
-            "prerequisites": t["prerequisites"],
-        }
-        for t in CURRICULUM_TOPICS
-    ]
-    return jsonify(summaries)
+    return jsonify(
+        [
+            {
+                "slug": topic["slug"],
+                "title": topic["title"],
+                "category": topic["category"],
+                "difficulty": topic["difficulty"],
+                "summary": topic["summary"],
+                "prerequisites": topic["prerequisites"],
+            }
+            for topic in CURRICULUM_TOPICS
+        ]
+    )
 
 
-@app.route("/api/topics/<slug>", methods=["GET"])
-def api_get_topic_by_slug(slug):
-    topic = next((t for t in CURRICULUM_TOPICS if t["slug"] == slug), None)
-    if not topic:
-        return jsonify({"status": "error", "error": {"code": "TOPIC_NOT_FOUND", "message": f'Topic "{slug}" not found.'}}), 404
+@app.get("/api/topics/<slug>")
+def api_get_topic_by_slug(slug: str):
+    topic = next((item for item in CURRICULUM_TOPICS if item["slug"] == slug), None)
+    if topic is None:
+        return _api_error("TOPIC_NOT_FOUND", f'Topic "{slug}" not found.', 404)
     return jsonify(topic)
 
 
-@app.route("/api/datasets", methods=["GET"])
+@app.get("/api/datasets")
 def api_get_datasets():
     schema = _fetch_live_schema()
     return jsonify(
         [
             {
                 "id": DATASET_ID,
-                "name": schema["name"],
-                "version": "1.1",
-                "description": schema["description"],
-                "tableNames": [t["name"] for t in schema["tables"]],
+                "name": DATASET_NAME,
+                "version": DATASET_VERSION,
+                "description": DATASET_DESCRIPTION,
+                "tableNames": [table["name"] for table in schema["tables"]],
             }
         ]
     )
 
 
-@app.route("/api/datasets/<dataset_id>/schema", methods=["GET"])
-def api_get_dataset_schema(dataset_id):
+@app.get("/api/datasets/<dataset_id>/schema")
+def api_get_dataset_schema(dataset_id: str):
     if dataset_id != DATASET_ID:
-        return jsonify({"status": "error", "error": {"code": "UNKNOWN_DATASET", "message": f'Unknown dataset "{dataset_id}".'}}), 404
+        return _api_error("UNKNOWN_DATASET", f'Unknown dataset "{dataset_id}".', 404)
     return jsonify(_fetch_live_schema())
 
 
-@app.route("/api/query/analyze", methods=["POST"])
+@app.post("/api/query/analyze")
 def api_analyze_query():
-    data = request.get_json(silent=True) or {}
-    query = data.get("query", "")
-    dialect = data.get("dialect", "mysql")
-    dataset_id = data.get("datasetId", DATASET_ID)
-    return jsonify(_analyze_sql(query, dialect, dataset_id))
+    payload, error_response = _read_query_payload()
+    if error_response:
+        return error_response
+    return jsonify(_analyze_sql(payload["query"], payload["dialect"], payload["datasetId"]))
 
 
-@app.route("/api/query/evaluate", methods=["POST"])
+@app.post("/api/query/evaluate")
 def api_evaluate_query():
-    data = request.get_json(silent=True) or {}
-    query = data.get("query", "")
-    dialect = data.get("dialect", "mysql")
-    dataset_id = data.get("datasetId", DATASET_ID)
+    payload, error_response = _read_query_payload()
+    if error_response:
+        return error_response
 
-    analysis = _analyze_sql(query, dialect, dataset_id)
+    analysis = _analyze_sql(payload["query"], payload["dialect"], payload["datasetId"])
     if analysis["status"] != "valid":
-        msg = analysis["diagnostics"][0]["message"] if analysis["diagnostics"] else "Invalid SQL query."
-        return jsonify({"status": "error", "error": {"code": "INVALID_QUERY", "message": msg}}), 400
+        message = analysis["diagnostics"][0]["message"] if analysis["diagnostics"] else "Invalid SQL query."
+        return _api_error("INVALID_QUERY", message, 400)
 
-    exec_sql = _prepare_sqlite_query(query, dialect)
-    result = execute_query(exec_sql, confirmed=True)
+    sqlite_sql = _prepare_sqlite_query(payload["query"], payload["dialect"])
+    result = execute_query(sqlite_sql)
+    if not result.get("success"):
+        message = result.get("error", "Query execution failed.")
+        return _api_error("EXECUTION_ERROR", message, 400)
 
-    if not result.get("success", False):
-        return (
-            jsonify(
-                {
-                    "status": "error",
-                    "error": {
-                        "code": "EXECUTION_ERROR",
-                        "message": result.get("error", "Query execution failed."),
-                    },
-                }
-            ),
-            400,
-        )
-
-    raw_cols = result.get("columns", [])
-    raw_rows = result.get("rows", [])
-
-    # Normalize rows into ResultCell[][] regardless of whether execute_query returns list[dict] or list[list]
-    formatted_rows = []
-    for row in raw_rows:
-        if isinstance(row, dict):
-            formatted_rows.append([row.get(col) for col in raw_cols])
+    columns = result["columns"]
+    rows = result["rows"]
+    sample_row = rows[0] if rows else []
+    formatted_columns = []
+    for index, name in enumerate(columns):
+        value = sample_row[index] if index < len(sample_row) else None
+        if isinstance(value, bool):
+            column_type = "boolean"
+        elif isinstance(value, (int, float)):
+            column_type = "number"
+        elif isinstance(value, str):
+            column_type = "string"
         else:
-            formatted_rows.append(list(row))
-
-    sample_row = formatted_rows[0] if formatted_rows else []
-    formatted_cols = []
-    for idx, col_name in enumerate(raw_cols):
-        sample_val = sample_row[idx] if idx < len(sample_row) else None
-        col_type = "number" if isinstance(sample_val, (int, float)) and not isinstance(sample_val, bool) else "string"
-        formatted_cols.append({"name": col_name, "type": col_type})
+            column_type = "unknown"
+        formatted_columns.append({"name": name, "type": column_type})
 
     return jsonify(
         {
             "status": "success",
-            "datasetId": dataset_id,
-            "dialect": dialect,
-            "columns": formatted_cols,
-            "rows": formatted_rows,
-            "rowCount": len(formatted_rows),
+            "datasetId": payload["datasetId"],
+            "dialect": payload["dialect"],
+            "columns": formatted_columns,
+            "rows": rows,
+            "rowCount": len(rows),
+            "truncated": result["truncated"],
         }
     )
 
 
 # ---------------------------------------------------------------------------
-# Legacy v1 Routes (Preserved for compatibility)
+# Legacy v1 routes kept for read-only compatibility; they do not bypass the sandbox.
 # ---------------------------------------------------------------------------
-@app.route("/", methods=["GET"])
+@app.get("/")
 def home():
     return jsonify({"message": "Interactive SQL Learning Tool Backend", "status": "Running"})
 
 
-@app.route("/api/tables", methods=["GET"])
+@app.get("/api/tables")
 def get_tables():
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        SELECT name
-        FROM sqlite_master
-        WHERE type = 'table'
-        AND name NOT LIKE 'sqlite_%'
-        """
+    schema = _fetch_live_schema()
+    table_names = [table["name"] for table in schema["tables"] if table["name"] != "HonorStudents"]
+    return jsonify({"success": True, "tables": table_names})
+
+
+@app.get("/api/schema/<table_name>")
+def get_schema(table_name: str):
+    schema = _fetch_live_schema()
+    table = next((item for item in schema["tables"] if item["name"] == table_name), None)
+    if table is None or table_name == "HonorStudents":
+        return jsonify({"success": False, "error": "Table not found"}), 404
+    return jsonify(
+        {
+            "success": True,
+            "table": table_name,
+            "columns": [
+                {
+                    "name": column["name"],
+                    "type": column["dataType"],
+                    "primary_key": column.get("isPrimaryKey", False),
+                    "not_null": not column["nullable"],
+                }
+                for column in table["columns"]
+            ],
+        }
     )
-    tables = [row["name"] for row in cursor.fetchall()]
-    conn.close()
-    return jsonify({"success": True, "tables": tables})
 
 
-@app.route("/api/schema/<table_name>", methods=["GET"])
-def get_schema(table_name):
+@app.get("/api/data/<table_name>")
+def get_data(table_name: str):
+    if table_name not in {"Department", "Student", "Course", "Enrollment", "Teacher"}:
+        return jsonify({"success": False, "error": "Table not found"}), 404
     conn = get_connection()
-    cursor = conn.cursor()
     try:
-        cursor.execute(
-            """
-            SELECT name FROM sqlite_master
-            WHERE type = 'table' AND name = ?
-            """,
-            (table_name,),
-        )
-        if cursor.fetchone() is None:
-            return jsonify({"success": False, "error": "Table not found"}), 404
-        cursor.execute(f'PRAGMA table_info("{table_name}")')
-        columns = [
-            {
-                "name": row["name"],
-                "type": row["type"],
-                "primary_key": bool(row["pk"]),
-                "not_null": bool(row["notnull"]),
-            }
-            for row in cursor.fetchall()
-        ]
-        return jsonify({"success": True, "table": table_name, "columns": columns})
-    finally:
-        conn.close()
-
-
-@app.route("/api/data/<table_name>", methods=["GET"])
-def get_data(table_name):
-    conn = get_connection()
-    cursor = conn.cursor()
-    try:
-        cursor.execute(
-            """
-            SELECT name FROM sqlite_master
-            WHERE type = 'table' AND name = ?
-            """,
-            (table_name,),
-        )
-        if cursor.fetchone() is None:
-            return jsonify({"success": False, "error": "Table not found"}), 404
         safe_name = table_name.replace('"', '""')
-        cursor.execute(f'SELECT * FROM "{safe_name}"')
-        rows = [dict(row) for row in cursor.fetchall()]
+        cursor = conn.execute(f'SELECT * FROM "{safe_name}" LIMIT {MAX_RESULT_ROWS + 1}')
         columns = [description[0] for description in cursor.description]
+        rows = [dict(row) for row in cursor.fetchmany(MAX_RESULT_ROWS)]
         return jsonify(
             {
                 "success": True,
@@ -800,51 +939,48 @@ def get_data(table_name):
         conn.close()
 
 
-@app.route("/api/query", methods=["POST"])
-def run_query():
-    data = request.get_json(silent=True) or {}
-    query = data.get("query")
-    if not isinstance(query, str) or not query.strip():
-        return jsonify({"success": False, "error": "SQL query is required"}), 400
+@app.post("/api/query")
+def run_legacy_query():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("query"), str):
+        return jsonify({"success": False, "error": "A SQL query string is required"}), 400
 
-    precheck = execute_query(query, confirmed=False)
-    if precheck.get("confirmation_required"):
-        token = _store_token(query)
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "confirmation_required": True,
-                    "confirmation_token": token,
-                    "message": precheck.get("message", "Confirmation required"),
-                }
-            ),
-            200,
-        )
-
-    return jsonify(execute_query(query, confirmed=True))
+    result = execute_query(data["query"])
+    if not result.get("success"):
+        return jsonify(result), 400
+    object_rows = [dict(zip(result["columns"], row)) for row in result["rows"]]
+    return jsonify(
+        {
+            "success": True,
+            "columns": result["columns"],
+            "rows": object_rows,
+            "total_records": result["total_records"],
+            "truncated": result["truncated"],
+        }
+    )
 
 
-@app.route("/api/query/confirm", methods=["POST"])
-def confirm_query():
-    data = request.get_json(silent=True) or {}
-    token = data.get("token")
-    if not isinstance(token, str) or not token:
-        return jsonify({"success": False, "error": "Confirmation token is required"}), 400
-    stored_query = _validate_and_pop_token(token)
-    if not stored_query:
-        return jsonify({"success": False, "error": "Invalid, expired, or already-used token"}), 400
-    return jsonify(execute_query(stored_query, confirmed=True))
+@app.post("/api/query/confirm")
+def confirm_legacy_query():
+    return _api_error(
+        "READ_ONLY_SANDBOX",
+        "Query confirmation is disabled. The shared sample database is read-only.",
+        410,
+    )
 
 
-@app.route("/api/reset", methods=["POST"])
+@app.post("/api/reset")
 def reset_db():
-    try:
-        reset_database()
-        return jsonify({"success": True, "message": "Database reset successfully"})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    return _api_error(
+        "RESET_DISABLED",
+        "Database reset is disabled over HTTP. Reset sample data through the local development tools only.",
+        403,
+    )
 
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+    app.run(
+        host=os.getenv("HOST", "127.0.0.1"),
+        port=int(os.getenv("PORT", "5000")),
+        debug=False,
+    )

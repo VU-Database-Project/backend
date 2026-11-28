@@ -1,17 +1,20 @@
 import os
 import sqlite3
+from pathlib import Path
 
-DATABASE = os.getenv("DATABASE_PATH", os.path.join("database", "learning.db"))
+
+BASE_DIR = Path(__file__).resolve().parent
+DATABASE = Path(
+    os.getenv("DATABASE_PATH", str(BASE_DIR / "database" / "learning.db"))
+).expanduser()
 
 
 def get_connection():
-    db_dir = os.path.dirname(DATABASE)
-    if db_dir:
-        os.makedirs(db_dir, exist_ok=True)
-
-    conn = sqlite3.connect(DATABASE)
+    DATABASE.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DATABASE), timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
     return conn
 
 
@@ -24,7 +27,6 @@ def _seed_schema(cursor):
         DROP TABLE IF EXISTS Course;
         DROP TABLE IF EXISTS Student;
         DROP TABLE IF EXISTS Department;
-        DROP TABLE IF EXISTS students;
 
         CREATE TABLE Department (
             DepartmentID INT PRIMARY KEY,
@@ -133,8 +135,8 @@ def _seed_schema(cursor):
 
 def initialize_database():
     conn = get_connection()
-    cursor = conn.cursor()
     try:
+        cursor = conn.cursor()
         cursor.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='Department';"
         )
@@ -146,10 +148,10 @@ def initialize_database():
 
 
 def reset_database():
+    """Reset the synthetic sample data. Intended for local tests, not exposed over HTTP."""
     conn = get_connection()
-    cursor = conn.cursor()
     try:
-        _seed_schema(cursor)
+        _seed_schema(conn.cursor())
         conn.commit()
     finally:
         conn.close()
@@ -157,4 +159,4 @@ def reset_database():
 
 if __name__ == "__main__":
     initialize_database()
-    print("Database initialized successfully!")
+    print(f"Database initialized successfully at {DATABASE}")
