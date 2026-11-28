@@ -1340,11 +1340,38 @@ def confirm_legacy_query():
 
 @app.post("/api/reset")
 def reset_db():
-    return _api_error(
-        "RESET_DISABLED",
-        "Database reset is disabled to protect PostgreSQL/Supabase records.",
-        403,
-    )
+    if not is_postgres():
+        return _api_error(
+            "DATABASE_NOT_CONFIGURED",
+            "PostgreSQL is not configured for this service.",
+            503,
+        )
+
+    conn = get_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("DROP VIEW IF EXISTS honorstudents CASCADE;")
+            cursor.execute(
+                "DROP TABLE IF EXISTS enrollment, course, student, teacher, department CASCADE;"
+            )
+        conn.commit()
+    except DATABASE_ERRORS as exc:
+        conn.rollback()
+        return _api_error("RESET_ERROR", str(exc), 500)
+    finally:
+        conn.close()
+
+    try:
+        initialize_database()
+        return jsonify(
+            {
+                "status": "success",
+                "success": True,
+                "message": "Database reset to initial university-demo-v1 state.",
+            }
+        )
+    except DATABASE_ERRORS as exc:
+        return _api_error("RESET_ERROR", str(exc), 500)
 
 
 if __name__ == "__main__":
