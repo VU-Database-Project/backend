@@ -1,8 +1,10 @@
 import sqlite3
 import time
+from datetime import date, datetime, time as datetime_time
+from decimal import Decimal
 from typing import Any
 
-from database import get_connection
+from database import DATABASE_ERRORS, get_connection, is_postgres
 
 
 MAX_QUERY_LENGTH = 10_000
@@ -82,15 +84,19 @@ def sql_authorizer(action: int, arg1: str | None, arg2: str | None, database: st
 
 def _prepare_read_only_connection():
     conn = get_connection()
-    # query_only is defense in depth; the authorizer below also blocks DDL, DML,
-    # transactions, PRAGMAs, ATTACH/DETACH, and system table reads.
-    conn.execute("PRAGMA query_only = ON;")
-    conn.set_authorizer(sql_authorizer)
-    started_at = time.monotonic()
-    conn.set_progress_handler(
-        lambda: int(time.monotonic() - started_at > QUERY_TIMEOUT_SECONDS),
-        1_000,
-    )
+    if is_postgres():
+        conn.set_session(readonly=True)
+        with conn.cursor() as cursor:
+            cursor.execute("SET LOCAL statement_timeout = '1000ms'")
+    else:
+        # query_only and the authorizer protect local SQLite execution.
+        conn.execute("PRAGMA query_only = ON;")
+        conn.set_authorizer(sql_authorizer)
+        started_at = time.monotonic()
+        conn.set_progress_handler(
+            lambda: int(time.monotonic() - started_at > QUERY_TIMEOUT_SECONDS),
+            1_000,
+        )
     return conn
 
 
@@ -103,17 +109,28 @@ def validate_read_only_query(query: str) -> None:
 
     sql = query.strip()
     is_explain = sql[:7].casefold() == "explain"
-    plan_sql = sql if is_explain else f"EXPLAIN QUERY PLAN {sql}"
+    if is_explain:
+        plan_sql = sql
+    elif is_postgres():
+        plan_sql = f"EXPLAIN {sql}"
+    else:
+        plan_sql = f"EXPLAIN QUERY PLAN {sql}"
     conn = _prepare_read_only_connection()
     try:
-        conn.execute(plan_sql).fetchall()
+        cursor = conn.cursor()
+        cursor.execute(plan_sql)
+        cursor.fetchall()
     finally:
         conn.close()
 
 
-def _serialize_cell(value: Any) -> str | int | float | bool | None:
+def serialize_cell(value: Any) -> str | int | float | bool | None:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, (date, datetime, datetime_time)):
+        return value.isoformat()
     if isinstance(value, bytes):
         return "0x" + value.hex()
     return str(value)
@@ -138,11 +155,16 @@ def execute_query(query: str, confirmed: bool = False) -> dict:
                 "error": "Only read-only SELECT, CTE SELECT, and EXPLAIN queries are allowed.",
             }
 
-        columns = [description[0] for description in cursor.description]
+        columns = [
+            description.name
+            if hasattr(description, "name")
+            else description[0]
+            for description in cursor.description
+        ]
         fetched = cursor.fetchmany(MAX_RESULT_ROWS + 1)
         truncated = len(fetched) > MAX_RESULT_ROWS
         rows = [
-            [_serialize_cell(value) for value in row]
+            [serialize_cell(value) for value in row]
             for row in fetched[:MAX_RESULT_ROWS]
         ]
         return {
@@ -152,11 +174,11 @@ def execute_query(query: str, confirmed: bool = False) -> dict:
             "total_records": len(rows),
             "truncated": truncated,
         }
-    except sqlite3.Error as exc:
+    except DATABASE_ERRORS as exc:
         message = str(exc)
-        if "not authorized" in message.casefold():
+        if "not authorized" in message.casefold() or "read-only transaction" in message.casefold():
             message = "This statement is not permitted in the learning playground."
-        elif "interrupted" in message.casefold():
+        elif "interrupted" in message.casefold() or "statement timeout" in message.casefold():
             message = "Query exceeded the execution time limit."
         return {"success": False, "error": message}
     finally:

@@ -1,6 +1,7 @@
-# SQL Explorer API (experimental backend)
+# SQL Explorer API
 
-Flask API and a local SQLite seed database for the experimental `Emon-lite/sql-explorer_test1` frontend. This backend is not the original production backend and is not deployed by this integration work.
+Flask API for the SQL Explorer frontend. It uses local SQLite by default and can use
+PostgreSQL, including Supabase PostgreSQL, when `DATABASE_URL` is configured.
 
 ## Run locally
 
@@ -12,26 +13,45 @@ export FRONTEND_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 python app.py
 ```
 
-The app listens on `127.0.0.1:5000` by default and stores the synthetic dataset at `database/learning.db` (override with `DATABASE_PATH`). For a local Vite preview that needs an externally reachable API process, use `HOST=0.0.0.0` and a development-only port. Set `FRONTEND_ORIGINS` explicitly if the browser calls this backend directly; the Vite proxy avoids browser CORS in the standard local setup.
+The app listens on `127.0.0.1:5000` by default. Without `DATABASE_URL`, the synthetic
+dataset is stored at `database/learning.db` (override with `DATABASE_PATH`). With
+`DATABASE_URL`, the backend connects to PostgreSQL using `psycopg2` and sets
+`search_path` to `public`.
 
-`.env.example` lists environment-variable names for reference only. Export them in the shell or configure them in the process manager; this app does not load `.env` files automatically.
+Get the PostgreSQL connection string from the Supabase project's **Connect** dialog and
+provide it as a server-side environment variable. `.env.example` lists variable names
+for reference; this app does not load `.env` files automatically.
+
+On PostgreSQL startup, missing learning tables and the `honorstudents` view are created
+with `IF NOT EXISTS` / `CREATE OR REPLACE VIEW`. Seed rows use `ON CONFLICT DO NOTHING`.
+Existing tables are not dropped or replaced; a conflicting schema causes startup to fail.
+The `/api/reset` endpoint is disabled for PostgreSQL.
 
 ## Frontend API
 
 - `GET /api/topics`
 - `GET /api/topics/:slug`
+- `GET /api/health/db` (PostgreSQL-only; read-only `SELECT 1` and student count)
 - `GET /api/datasets`
 - `GET /api/datasets/:id/schema`
 - `POST /api/query/analyze`
 - `POST /api/query/evaluate`
 
+The database health endpoint returns an error when `DATABASE_URL` is not configured
+and never falls back to SQLite. Its response does not include connection credentials.
+
 The request shape for analysis/evaluation is `{ "query": "...", "dialect": "mysql" | "tsql", "datasetId": "university-demo-v1" }`. Responses and feature mapping are documented in the frontend repository's `docs/API_INTEGRATION_AUDIT.md`.
 
 ## Safety model
 
-The shared sample data is read-only over HTTP. Query evaluation allows a bounded, single read-only statement over the six whitelisted sample relations, uses an SQLite authorizer and `query_only`, applies a one-second execution budget, and returns at most 500 rows. The legacy confirmation/reset routes cannot enable writes. `reset_database()` is an internal development/test helper and is not exposed as a mutating API.
+Read-only queries use a PostgreSQL read-only transaction and a one-second statement
+timeout, or SQLite's authorizer/query-only mode locally. Results are limited to 500 rows.
+Successful mutation statements executed through the playground are persisted. The API
+does not currently authenticate users; do not expose it publicly with a privileged
+database account.
 
-The MySQL and T-SQL dialects are a curriculum-focused compatibility layer over SQLite; this is not a live MySQL or SQL Server service.
+MySQL and T-SQL are curriculum-focused compatibility layers over PostgreSQL or SQLite,
+not live MySQL or SQL Server services.
 
 ## Tests
 

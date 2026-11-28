@@ -1,18 +1,24 @@
 import json
 import os
 import re
-import sqlite3
 import uuid
 from pathlib import Path
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
-from database import get_connection, initialize_database, reset_database
+from database import (
+    DATABASE_ERRORS,
+    get_connection,
+    initialize_database,
+    is_postgres,
+    reset_database,
+)
 from query_executor import (
     MAX_QUERY_LENGTH,
     MAX_RESULT_ROWS,
     execute_query,
+    serialize_cell,
     validate_read_only_query,
 )
 
@@ -28,6 +34,14 @@ DATASET_DESCRIPTION = (
 )
 DIALECTS = {"mysql", "tsql"}
 DML_DDL_KEYWORDS = {"CREATE", "ALTER", "DROP", "TRUNCATE", "INSERT", "UPDATE", "DELETE"}
+POSTGRES_DATASET_RELATIONS = (
+    "department",
+    "student",
+    "course",
+    "enrollment",
+    "teacher",
+    "honorstudents",
+)
 
 with (BASE_DIR / "curriculum.json").open(encoding="utf-8") as curriculum_file:
     CURRICULUM_TOPICS = json.load(curriculum_file)
@@ -63,7 +77,7 @@ CORS(
     },
 )
 
-# Initialise the local dataset before the WSGI application serves requests.
+# Initialize the configured dataset before the WSGI application serves requests.
 initialize_database()
 
 
@@ -175,12 +189,16 @@ def _find_matching_parenthesis(sql: str, open_index: int) -> int | None:
     return None
 
 
-def _rewrite_sql_functions(sql: str, dialect: str) -> str:
+def _rewrite_sql_functions(sql: str, dialect: str, backend: str = "sqlite") -> str:
     """Translate only code tokens, leaving quoted strings, identifiers, and comments intact."""
     out: list[str] = []
     index = 0
     date_formats = {"YEAR": "%Y", "MONTH": "%m", "DAY": "%d"}
-    tsql_names = {"ISNULL": "IFNULL", "LEN": "LENGTH"}
+    function_names = {
+        "IFNULL": "COALESCE" if backend == "postgres" else "IFNULL",
+        "ISNULL": "COALESCE" if backend == "postgres" else "IFNULL",
+        "LEN": "LENGTH",
+    }
 
     while index < len(sql):
         if sql.startswith("--", index) or sql.startswith("/*", index) or sql[index] in "'\"`[":
@@ -203,14 +221,25 @@ def _rewrite_sql_functions(sql: str, dialect: str) -> str:
             if upper_name in date_formats and next_code < len(sql) and sql[next_code] == "(":
                 close = _find_matching_parenthesis(sql, next_code)
                 if close is not None:
-                    argument = _rewrite_sql_functions(sql[next_code + 1 : close], dialect).strip()
-                    out.append(f"CAST(strftime('{date_formats[upper_name]}', {argument}) AS INTEGER)")
+                    argument = _rewrite_sql_functions(
+                        sql[next_code + 1 : close], dialect, backend
+                    ).strip()
+                    if backend == "postgres":
+                        out.append(
+                            f"CAST(EXTRACT({upper_name} FROM {argument}) AS INTEGER)"
+                        )
+                    else:
+                        out.append(
+                            f"CAST(strftime('{date_formats[upper_name]}', {argument}) AS INTEGER)"
+                        )
                     index = close + 1
                     continue
 
-            if dialect == "tsql" and upper_name in tsql_names:
+            if upper_name in function_names and (
+                dialect == "tsql" or upper_name == "IFNULL"
+            ):
                 following = next_code < len(sql) and sql[next_code] == "("
-                out.append(tsql_names[upper_name] if following else name)
+                out.append(function_names[upper_name] if following else name)
             else:
                 out.append(name)
             index = end
@@ -263,8 +292,7 @@ def _find_top_clauses(tokens: list[dict]) -> list[dict]:
     return clauses
 
 
-def _prepare_sqlite_query(sql: str, dialect: str) -> str:
-    """Translate the dialect-specific syntax used by the learning curriculum to SQLite."""
+def _rewrite_tsql_top(sql: str, dialect: str) -> str:
     prepared = sql.strip()
     if dialect == "tsql":
         tokens = _tokenize_sql(prepared)
@@ -285,13 +313,62 @@ def _prepare_sqlite_query(sql: str, dialect: str) -> str:
                 + f" LIMIT {top_clause['count']}"
                 + without_top[insertion:]
             )
+    return prepared
 
-    return _rewrite_sql_functions(prepared, dialect)
+
+def _prepare_sqlite_query(sql: str, dialect: str) -> str:
+    """Translate dialect-specific syntax for local SQLite execution."""
+    return _rewrite_sql_functions(_rewrite_tsql_top(sql, dialect), dialect)
+
+
+def _rewrite_postgres_quoted_identifiers(sql: str) -> str:
+    replacements = []
+    for token in _tokenize_sql(sql):
+        if token["kind"] != "quoted_identifier":
+            continue
+        text = token["text"]
+        closer = "]" if text.startswith("[") else text[0]
+        identifier = text[1:-1] if text.endswith(closer) else text[1:]
+        identifier = identifier.replace(closer * 2, closer).lower()
+        quoted_identifier = '"' + identifier.replace('"', '""') + '"'
+        replacements.append((token["start"], token["end"], quoted_identifier))
+
+    for start, end, replacement in reversed(replacements):
+        sql = sql[:start] + replacement + sql[end:]
+    return sql
+
+
+def _prepare_postgresql_query(sql: str, dialect: str) -> str:
+    """Translate the supported MySQL/T-SQL subset to PostgreSQL syntax."""
+    prepared = _rewrite_tsql_top(sql, dialect)
+    prepared = _rewrite_sql_functions(prepared, dialect, backend="postgres")
+    return _rewrite_postgres_quoted_identifiers(prepared)
 
 
 def _prepare_mutation_sql(sql: str, dialect: str) -> str:
-    """Normalize MySQL/T-SQL DDL and DML syntax for SQLite execution."""
+    """Normalize MySQL/T-SQL mutation syntax for the configured database."""
     cleaned = sql.strip().rstrip(";").strip()
+    if is_postgres():
+        cleaned = _rewrite_postgres_quoted_identifiers(cleaned)
+        if dialect == "tsql":
+            cleaned = re.sub(
+                r"\bIDENTITY\s*\(\s*\d+\s*,\s*\d+\s*\)",
+                "GENERATED BY DEFAULT AS IDENTITY",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+        else:
+            cleaned = re.sub(
+                r"\bAUTO_INCREMENT\b",
+                "GENERATED BY DEFAULT AS IDENTITY",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+        cleaned = re.sub(r"\bISNULL\s*\(", "COALESCE(", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\bIFNULL\s*\(", "COALESCE(", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\bLEN\s*\(", "LENGTH(", cleaned, flags=re.IGNORECASE)
+        return cleaned
+
     if dialect == "tsql":
         cleaned = re.sub(
             r"\bIDENTITY\s*\(\s*\d+\s*,\s*\d+\s*\)",
@@ -630,9 +707,9 @@ def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
                 "sourceText": raw.rstrip(";").strip(),
                 "title": f"Execute {first_word} {'Schema' if is_ddl else 'Table'} Update",
                 "explanation": (
-                    f"Modifies {target_table} in the live SQLite database and displays the updated rows."
+                    f"Modifies {target_table} in the live database and displays the updated rows."
                     if target_table and not is_ddl
-                    else "Applies this change directly to the live SQLite database."
+                    else "Applies this change directly to the live database."
                 ),
             }
         ]
@@ -739,15 +816,23 @@ def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
             [_make_diagnostic("DIALECT_BACKTICK_IDENTIFIER_IN_TSQL", message)],
         )
 
-    sqlite_sql = _prepare_sqlite_query(raw, dialect)
+    prepared_sql = (
+        _prepare_postgresql_query(raw, dialect)
+        if is_postgres()
+        else _prepare_sqlite_query(raw, dialect)
+    )
     try:
-        validate_read_only_query(sqlite_sql)
+        validate_read_only_query(prepared_sql)
     except ValueError as exc:
         return _analysis_result(raw, dialect, "syntax_error", str(exc), [_make_diagnostic("INVALID_QUERY", str(exc))])
-    except sqlite3.Error as exc:
+    except DATABASE_ERRORS as exc:
         error_message = str(exc)
         lowered = error_message.casefold()
-        if "not authorized" in lowered or "prohibited" in lowered:
+        if (
+            "not authorized" in lowered
+            or "permission denied" in lowered
+            or "prohibited" in lowered
+        ):
             return _analysis_result(
                 raw,
                 dialect,
@@ -755,10 +840,16 @@ def _analyze_sql(query: str, dialect: str, dataset_id: str) -> dict:
                 "This query uses a system table or function that is not permitted in the learning playground.",
                 [_make_diagnostic("SANDBOX_PROHIBITED_OBJECT", "System tables and restricted SQLite functions cannot be queried.", "warning")],
             )
-        if "no such table" in lowered or "no such column" in lowered or "ambiguous column" in lowered:
+        if (
+            "no such table" in lowered
+            or "no such column" in lowered
+            or "ambiguous column" in lowered
+            or "does not exist" in lowered
+            or "ambiguous" in lowered
+        ):
             status = "semantic_error"
             code = "UNKNOWN_IDENTIFIER"
-        elif "interrupted" in lowered:
+        elif "interrupted" in lowered or "statement timeout" in lowered:
             status = "unsupported"
             code = "QUERY_TIMEOUT"
             error_message = "Query analysis exceeded the execution time limit."
@@ -818,6 +909,93 @@ def _fetch_live_schema() -> dict:
     conn = get_connection()
     cursor = conn.cursor()
     try:
+        if is_postgres():
+            cursor.execute(
+                """
+                SELECT table_name,
+                       CASE WHEN table_type = 'VIEW' THEN 'view' ELSE 'table' END
+                FROM information_schema.tables
+                WHERE table_schema = 'public'
+                  AND table_type IN ('BASE TABLE', 'VIEW')
+                  AND table_name = ANY(%s)
+                ORDER BY table_name
+                """,
+                (list(POSTGRES_DATASET_RELATIONS),),
+            )
+            relations = cursor.fetchall()
+            tables = []
+            for relation_name, relation_type in relations:
+                cursor.execute(
+                    """
+                    SELECT kcu.column_name, ccu.table_name, ccu.column_name
+                    FROM information_schema.key_column_usage AS kcu
+                    JOIN information_schema.constraint_column_usage AS ccu
+                      ON ccu.constraint_catalog = kcu.constraint_catalog
+                     AND ccu.constraint_schema = kcu.constraint_schema
+                     AND ccu.constraint_name = kcu.constraint_name
+                    WHERE kcu.table_schema = 'public'
+                      AND kcu.table_name = %s
+                      AND kcu.position_in_unique_constraint IS NOT NULL
+                    """,
+                    (relation_name,),
+                )
+                foreign_keys = {
+                    row[0]: f"{row[1]}.{row[2]}" for row in cursor.fetchall()
+                }
+                cursor.execute(
+                    """
+                    SELECT c.column_name, c.data_type, c.is_nullable,
+                           EXISTS (
+                               SELECT 1
+                               FROM information_schema.key_column_usage AS kcu
+                               JOIN information_schema.table_constraints AS tc
+                                 ON tc.constraint_catalog = kcu.constraint_catalog
+                                AND tc.constraint_schema = kcu.constraint_schema
+                                AND tc.constraint_name = kcu.constraint_name
+                               WHERE tc.constraint_type = 'PRIMARY KEY'
+                                 AND kcu.table_schema = c.table_schema
+                                 AND kcu.table_name = c.table_name
+                                 AND kcu.column_name = c.column_name
+                           )
+                    FROM information_schema.columns AS c
+                    WHERE c.table_schema = 'public'
+                      AND c.table_name = %s
+                    ORDER BY c.ordinal_position
+                    """,
+                    (relation_name,),
+                )
+                columns = []
+                for column_name, data_type, nullable, is_primary_key in cursor.fetchall():
+                    entry = {
+                        "name": column_name,
+                        "dataType": data_type or "TEXT",
+                        "nullable": nullable == "YES",
+                        "description": f"{column_name} ({data_type or 'TEXT'})",
+                        "isPrimaryKey": bool(is_primary_key),
+                    }
+                    if column_name in foreign_keys:
+                        entry["references"] = foreign_keys[column_name]
+                    columns.append(entry)
+
+                tables.append(
+                    {
+                        "name": relation_name,
+                        "description": (
+                            "Virtual view of students with CGPA >= 3.50"
+                            if relation_type == "view"
+                            else f"University sample table {relation_name}"
+                        ),
+                        "columns": columns,
+                    }
+                )
+
+            return {
+                "datasetId": DATASET_ID,
+                "name": DATASET_NAME,
+                "description": DATASET_DESCRIPTION,
+                "tables": tables,
+            }
+
         cursor.execute(
             """
             SELECT name, type
@@ -876,6 +1054,24 @@ def _fetch_live_schema() -> dict:
         conn.close()
 
 
+def _quote_dataset_table(table_name: str | None) -> str | None:
+    if not table_name:
+        return None
+    resolved_name = table_name
+    if is_postgres():
+        resolved_name = next(
+            (
+                table["name"]
+                for table in _fetch_live_schema()["tables"]
+                if table["name"].casefold() == table_name.casefold()
+            ),
+            "",
+        )
+        if resolved_name not in POSTGRES_DATASET_RELATIONS[:-1]:
+            return None
+    return '"' + resolved_name.replace('"', '""') + '"'
+
+
 # ---------------------------------------------------------------------------
 # v2 frontend endpoints
 # ---------------------------------------------------------------------------
@@ -902,6 +1098,47 @@ def api_get_topic_by_slug(slug: str):
     if topic is None:
         return _api_error("TOPIC_NOT_FOUND", f'Topic "{slug}" not found.', 404)
     return jsonify(topic)
+
+
+@app.get("/api/health/db")
+def api_database_health():
+    if not is_postgres():
+        return _api_error(
+            "DATABASE_NOT_CONFIGURED",
+            "PostgreSQL is not configured for this service.",
+            503,
+        )
+
+    conn = None
+    try:
+        conn = get_connection()
+        conn.set_session(readonly=True)
+        with conn.cursor() as cursor:
+            cursor.execute("SET LOCAL statement_timeout = '5000ms'")
+            cursor.execute("SELECT 1")
+            connection_check = cursor.fetchone()[0]
+            cursor.execute("SELECT COUNT(*) FROM student")
+            student_count = cursor.fetchone()[0]
+        return jsonify(
+            {
+                "status": "ok",
+                "database": "postgresql",
+                "checks": {
+                    "select_1": connection_check,
+                    "student_count": student_count,
+                },
+            }
+        )
+    except DATABASE_ERRORS as exc:
+        app.logger.error("Database health check failed (%s)", type(exc).__name__)
+        return _api_error(
+            "DATABASE_CHECK_FAILED",
+            "Unable to verify the configured PostgreSQL connection.",
+            503,
+        )
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 @app.get("/api/datasets")
@@ -954,6 +1191,15 @@ def api_evaluate_query():
     if first_word in DML_DDL_KEYWORDS:
         exec_sql = _prepare_mutation_sql(payload["query"], payload["dialect"])
         target_table = _extract_target_table(tokens, first_word)
+        quoted_target = _quote_dataset_table(target_table)
+
+        if is_postgres() and first_word in {"INSERT", "UPDATE", "DELETE", "TRUNCATE"}:
+            if quoted_target is None:
+                return _api_error(
+                    "INVALID_TARGET",
+                    "PostgreSQL mutations are limited to the configured learning dataset tables.",
+                    400,
+                )
 
         conn = get_connection()
         cursor = conn.cursor()
@@ -961,18 +1207,34 @@ def api_evaluate_query():
             if first_word == "TRUNCATE":
                 if not target_table:
                     raise ValueError("Invalid TRUNCATE syntax. Use: TRUNCATE TABLE TableName;")
-                safe_tbl = target_table.replace('"', '""')
-                exec_sql = f'DELETE FROM "{safe_tbl}"'
+                safe_tbl = quoted_target or (
+                    '"' + target_table.replace('"', '""') + '"'
+                )
+                exec_sql = (
+                    f"TRUNCATE TABLE {safe_tbl}"
+                    if is_postgres()
+                    else f"DELETE FROM {safe_tbl}"
+                )
 
             cursor.execute(exec_sql)
             affected = cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
             conn.commit()
 
             if target_table and first_word in {"INSERT", "UPDATE", "DELETE", "TRUNCATE"}:
-                safe_tbl = target_table.replace('"', '""')
-                cursor.execute(f'SELECT * FROM "{safe_tbl}" LIMIT {MAX_RESULT_ROWS + 1}')
-                col_names = [d[0] for d in cursor.description] if cursor.description else []
-                fetched = [list(r) for r in cursor.fetchmany(MAX_RESULT_ROWS)]
+                safe_tbl = quoted_target or (
+                    '"' + target_table.replace('"', '""') + '"'
+                )
+                cursor.execute(f"SELECT * FROM {safe_tbl} LIMIT {MAX_RESULT_ROWS + 1}")
+                col_names = [
+                    description.name
+                    if hasattr(description, "name")
+                    else description[0]
+                    for description in (cursor.description or [])
+                ]
+                fetched = [
+                    [serialize_cell(value) for value in row]
+                    for row in cursor.fetchmany(MAX_RESULT_ROWS)
+                ]
                 truncated = cursor.fetchone() is not None
                 sample = fetched[0] if fetched else []
                 formatted_cols = []
@@ -999,7 +1261,7 @@ def api_evaluate_query():
                         "truncated": truncated,
                     }
                 )
-        except sqlite3.Error as exc:
+        except DATABASE_ERRORS as exc:
             conn.rollback()
             return _api_error("EXECUTION_ERROR", str(exc), 400)
         except ValueError as exc:
@@ -1018,14 +1280,18 @@ def api_evaluate_query():
                     {"name": "RowsAffected", "type": "number"},
                     {"name": "Status", "type": "string"},
                 ],
-                "rows": [[first_word, affected, "Schema updated in live SQLite database"]],
+                "rows": [[first_word, affected, "Schema updated in live database"]],
                 "rowCount": 1,
                 "truncated": False,
             }
         )
 
-    sqlite_sql = _prepare_sqlite_query(payload["query"], payload["dialect"])
-    result = execute_query(sqlite_sql)
+    prepared_sql = (
+        _prepare_postgresql_query(payload["query"], payload["dialect"])
+        if is_postgres()
+        else _prepare_sqlite_query(payload["query"], payload["dialect"])
+    )
+    result = execute_query(prepared_sql)
     if not result.get("success"):
         message = result.get("error", "Query execution failed.")
         return _api_error("EXECUTION_ERROR", message, 400)
@@ -1106,9 +1372,21 @@ def get_data(table_name: str):
     conn = get_connection()
     try:
         safe_name = table_name.replace('"', '""')
-        cursor = conn.execute(f'SELECT * FROM "{safe_name}" LIMIT {MAX_RESULT_ROWS + 1}')
-        columns = [description[0] for description in cursor.description]
-        rows = [dict(row) for row in cursor.fetchmany(MAX_RESULT_ROWS)]
+        cursor = conn.cursor()
+        cursor.execute(f'SELECT * FROM "{safe_name}" LIMIT {MAX_RESULT_ROWS + 1}')
+        columns = [
+            description.name
+            if hasattr(description, "name")
+            else description[0]
+            for description in cursor.description
+        ]
+        rows = [
+            {
+                column: serialize_cell(value)
+                for column, value in zip(columns, row)
+            }
+            for row in cursor.fetchmany(MAX_RESULT_ROWS)
+        ]
         return jsonify(
             {
                 "success": True,
@@ -1154,6 +1432,12 @@ def confirm_legacy_query():
 
 @app.post("/api/reset")
 def reset_db():
+    if is_postgres():
+        return _api_error(
+            "RESET_DISABLED",
+            "Database reset is disabled for PostgreSQL/Supabase to protect stored data.",
+            403,
+        )
     try:
         reset_database()
         return jsonify(
